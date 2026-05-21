@@ -557,7 +557,7 @@ void drawVariantTrackGlyphs(QPainter& painter,
                      Qt::AlignRight | Qt::AlignTop | Qt::TextSingleLine,
                      metrics);
 
-    const int detailCount = std::min(2, preview.sites.size());
+    const int detailCount = std::min(2, static_cast<int>(preview.sites.size()));
     qreal detailTop = content.top() + 2.0;
     for (int index = 0; index < detailCount; ++index) {
         const PreviewVariantSite& site = preview.sites.at(index);
