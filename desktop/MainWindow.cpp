@@ -1,5 +1,7 @@
 #include "MainWindow.h"
 
+#include <algorithm>
+
 #include <QAction>
 #include <QApplication>
 #include <QComboBox>
@@ -21,6 +23,7 @@
 #include <QMessageBox>
 #include <QMap>
 #include <QPlainTextEdit>
+#include <QRegularExpression>
 #include <QStatusBar>
 #include <QTabWidget>
 #include <QTableWidget>
@@ -80,6 +83,127 @@ QString sanitizeFileStem(const QString& value) {
         return "review-item";
     }
     return sanitized.left(48);
+}
+
+const GenomeAssetDescriptor* matchingGenomeAsset(const SessionState& session,
+                                                 const QString& genome,
+                                                 const QString& kind) {
+    for (const GenomeAssetDescriptor& asset : session.genomeAssets) {
+        if (asset.genomeId == genome && asset.kind == kind) {
+            return &asset;
+        }
+    }
+    return nullptr;
+}
+
+QJsonArray requestHeadersToJson(const QList<RequestHeader>& headers) {
+    QJsonArray values;
+    for (const RequestHeader& header : headers) {
+        if (header.name.trimmed().isEmpty() && header.value.trimmed().isEmpty()) {
+            continue;
+        }
+        QJsonObject headerObject;
+        headerObject.insert("name", header.name);
+        headerObject.insert("value", header.value);
+        values.append(headerObject);
+    }
+    return values;
+}
+
+QString focusLocusForVariantEvidence(const SessionState& session) {
+    if (session.multiLocus && !session.loci.isEmpty()) {
+        return session.loci.first();
+    }
+    return session.locus;
+}
+
+QJsonObject requestVariantPreview(const QString& source, const QString& locus) {
+    const QByteArray sourceUtf8 = source.toUtf8();
+    const QByteArray locusUtf8 = locus.toUtf8();
+    const char* response = igv_variant_preview_json(sourceUtf8.constData(), locusUtf8.constData());
+    if (response == nullptr) {
+        return {};
+    }
+
+    const QJsonDocument document = QJsonDocument::fromJson(QByteArray(response));
+    return document.isObject() ? document.object() : QJsonObject();
+}
+
+bool isCoordinateLocus(const QString& locus) {
+    static const QRegularExpression kCoordinatePattern(R"(^\s*([^:\s]+):([0-9,]+)(?:-([0-9,]+))?\s*$)");
+    return kCoordinatePattern.match(locus).hasMatch();
+}
+
+QString coordinateContig(const QString& locus) {
+    static const QRegularExpression kCoordinatePattern(R"(^\s*([^:\s]+):([0-9,]+)(?:-([0-9,]+))?\s*$)");
+    const QRegularExpressionMatch match = kCoordinatePattern.match(locus);
+    return match.hasMatch() ? match.captured(1).trimmed() : QString();
+}
+
+QString normalizedReviewDecision(const QString& decision) {
+    const QString normalized = decision.trimmed().toLower().replace('_', '-').replace(' ', '-');
+    if (normalized == "validation") {
+        return "needs-validation";
+    }
+    return normalized;
+}
+
+QString reviewDecisionDisplay(const QString& decision) {
+    const QString normalized = normalizedReviewDecision(decision);
+    if (normalized.isEmpty()) {
+        return {};
+    }
+    if (normalized == "needs-validation") {
+        return "Needs Validation";
+    }
+
+    QString display = normalized;
+    display.replace('-', ' ');
+    if (!display.isEmpty()) {
+        display[0] = display.at(0).toUpper();
+    }
+    return display;
+}
+
+QColor reviewDecisionColor(const QString& decision) {
+    const QString normalized = normalizedReviewDecision(decision);
+    if (normalized == "somatic") {
+        return QColor("#f4d9cf");
+    }
+    if (normalized == "germline") {
+        return QColor("#d7e4ef");
+    }
+    if (normalized == "artifact") {
+        return QColor("#f1dad3");
+    }
+    if (normalized == "needs-validation") {
+        return QColor("#f6e6c8");
+    }
+    if (normalized == "uncertain") {
+        return QColor("#d9e5eb");
+    }
+    return QColor();
+}
+
+QString summarizeVariantCalls(const QJsonArray& calls, int alternateSamples, int calledSamples) {
+    QStringList summary;
+    for (int index = 0; index < std::min(3, static_cast<int>(calls.size())); ++index) {
+        const QJsonObject callObject = calls.at(index).toObject();
+        const QString sample = callObject.value("sample").toString().trimmed();
+        const QString genotype = callObject.value("genotype").toString().trimmed();
+        if (!sample.isEmpty() || !genotype.isEmpty()) {
+            summary.append(QString("%1 %2").arg(sample.isEmpty() ? "Sample" : sample,
+                                                genotype.isEmpty() ? "./." : genotype));
+        }
+    }
+
+    const QString carrierSummary =
+        calledSamples > 0 ? QString("%1/%2 alt carriers").arg(alternateSamples).arg(calledSamples)
+                          : QString("%1 alt carriers").arg(alternateSamples);
+    if (!summary.isEmpty()) {
+        return carrierSummary + " | " + summary.join(", ");
+    }
+    return carrierSummary;
 }
 
 }  // namespace
@@ -190,8 +314,32 @@ QJsonObject MainWindow::sessionToObject() const {
         itemObject.insert("locus", item.locus);
         itemObject.insert("label", item.label);
         itemObject.insert("status", item.status);
+        if (!item.decision.isEmpty()) {
+            itemObject.insert("decision", item.decision);
+        }
         itemObject.insert("note", item.note);
         reviewQueue.append(itemObject);
+    }
+
+    QJsonArray genomeAssets;
+    for (const GenomeAssetDescriptor& asset : session_.genomeAssets) {
+        QJsonObject assetObject;
+        assetObject.insert("genome", asset.genomeId);
+        assetObject.insert("name", asset.name);
+        assetObject.insert("kind", asset.kind);
+        assetObject.insert("source", asset.source);
+        assetObject.insert("requires_index", asset.requiresIndex);
+        if (!asset.indexSource.isEmpty()) {
+            assetObject.insert("index_source", asset.indexSource);
+        }
+        if (!asset.authProfile.isEmpty()) {
+            assetObject.insert("auth_profile", asset.authProfile);
+        }
+        const QJsonArray headerArray = requestHeadersToJson(asset.requestHeaders);
+        if (!headerArray.isEmpty()) {
+            assetObject.insert("request_headers", headerArray);
+        }
+        genomeAssets.append(assetObject);
     }
 
     QJsonArray tracks;
@@ -214,6 +362,13 @@ QJsonObject MainWindow::sessionToObject() const {
         if (!track.sampleId.isEmpty()) {
             trackObject.insert("sample_id", track.sampleId);
         }
+        if (!track.authProfile.isEmpty()) {
+            trackObject.insert("auth_profile", track.authProfile);
+        }
+        const QJsonArray headerArray = requestHeadersToJson(track.requestHeaders);
+        if (!headerArray.isEmpty()) {
+            trackObject.insert("request_headers", headerArray);
+        }
         if (track.kind == "alignment") {
             if (!track.experimentType.isEmpty()) {
                 trackObject.insert("experiment_type", track.experimentType);
@@ -235,6 +390,7 @@ QJsonObject MainWindow::sessionToObject() const {
     root.insert("multi_locus", session_.multiLocus);
     root.insert("genomes", genomes);
     root.insert("loci", loci);
+    root.insert("genome_assets", genomeAssets);
     root.insert("rois", rois);
     root.insert("review_queue", reviewQueue);
     root.insert("tracks", tracks);
@@ -322,18 +478,49 @@ void MainWindow::buildDockWidgets() {
     addDockWidget(Qt::LeftDockWidgetArea, sampleInfoDock_);
     tabifyDockWidget(readinessDock_, sampleInfoDock_);
 
+    genomeAssetsDock_ = new QDockWidget("Genome Assets", this);
+    genomeAssetsDock_->setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea);
+    genomeAssetTable_ = new QTableWidget(0, 5, genomeAssetsDock_);
+    genomeAssetTable_->setHorizontalHeaderLabels({"Genome", "Kind", "Asset", "Source", "Access"});
+    genomeAssetTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    genomeAssetTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    genomeAssetTable_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    genomeAssetTable_->horizontalHeader()->setStretchLastSection(true);
+    genomeAssetTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    genomeAssetTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    genomeAssetsDock_->setWidget(genomeAssetTable_);
+    addDockWidget(Qt::LeftDockWidgetArea, genomeAssetsDock_);
+    tabifyDockWidget(sampleInfoDock_, genomeAssetsDock_);
+
+    variantEvidenceDock_ = new QDockWidget("Variant Evidence", this);
+    variantEvidenceDock_->setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea);
+    variantEvidenceTable_ = new QTableWidget(0, 6, variantEvidenceDock_);
+    variantEvidenceTable_->setHorizontalHeaderLabels({"Track", "Site", "Change", "Quality", "Filter", "Calls"});
+    variantEvidenceTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    variantEvidenceTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    variantEvidenceTable_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    variantEvidenceTable_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+    variantEvidenceTable_->horizontalHeader()->setSectionResizeMode(4, QHeaderView::ResizeToContents);
+    variantEvidenceTable_->horizontalHeader()->setStretchLastSection(true);
+    variantEvidenceTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    variantEvidenceTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    variantEvidenceDock_->setWidget(variantEvidenceTable_);
+    addDockWidget(Qt::RightDockWidgetArea, variantEvidenceDock_);
+
     reviewDock_ = new QDockWidget("Review Queue", this);
     reviewDock_->setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea);
-    reviewQueueTable_ = new QTableWidget(0, 4, reviewDock_);
-    reviewQueueTable_->setHorizontalHeaderLabels({"Locus", "Label", "Status", "Note"});
+    reviewQueueTable_ = new QTableWidget(0, 5, reviewDock_);
+    reviewQueueTable_->setHorizontalHeaderLabels({"Locus", "Label", "Status", "Decision", "Note"});
     reviewQueueTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
     reviewQueueTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
     reviewQueueTable_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    reviewQueueTable_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
     reviewQueueTable_->horizontalHeader()->setStretchLastSection(true);
     reviewQueueTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
     reviewQueueTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     reviewDock_->setWidget(reviewQueueTable_);
     addDockWidget(Qt::RightDockWidgetArea, reviewDock_);
+    tabifyDockWidget(variantEvidenceDock_, reviewDock_);
 
     featureDock_ = new QDockWidget("Product Map", this);
     featureDock_->setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea);
@@ -369,6 +556,9 @@ void MainWindow::buildDockWidgets() {
 
     connect(reviewQueueTable_, &QTableWidget::itemDoubleClicked, this, [this]() {
         jumpToSelectedReviewItem();
+    });
+    connect(variantEvidenceTable_, &QTableWidget::itemDoubleClicked, this, [this]() {
+        queueSelectedVariantEvidence();
     });
 }
 
@@ -406,6 +596,7 @@ void MainWindow::buildMenus() {
 
     auto* reviewMenu = menuBar()->addMenu("&Review");
     reviewMenu->addAction("Add Current Locus to Queue", this, &MainWindow::addCurrentLocusToReviewQueue);
+    reviewMenu->addAction("Queue Selected Variant Evidence", this, &MainWindow::queueSelectedVariantEvidence);
     reviewMenu->addAction("Previous Item", this, &MainWindow::jumpToPreviousReviewItem);
     reviewMenu->addAction("Next Item", this, &MainWindow::jumpToNextReviewItem);
     reviewMenu->addAction("Next Pending Item", this, &MainWindow::jumpToNextPendingReviewItem);
@@ -416,6 +607,13 @@ void MainWindow::buildMenus() {
     reviewMenu->addAction("Jump to Selected Item", this, &MainWindow::jumpToSelectedReviewItem);
     reviewMenu->addAction("Mark Reviewed", this, [this]() { markSelectedReviewItem("reviewed"); });
     reviewMenu->addAction("Mark Needs Follow-up", this, [this]() { markSelectedReviewItem("follow-up"); });
+    auto* decisionMenu = reviewMenu->addMenu("Set Decision");
+    decisionMenu->addAction("Somatic", this, [this]() { setSelectedReviewDecision("somatic"); });
+    decisionMenu->addAction("Germline", this, [this]() { setSelectedReviewDecision("germline"); });
+    decisionMenu->addAction("Artifact", this, [this]() { setSelectedReviewDecision("artifact"); });
+    decisionMenu->addAction("Needs Validation", this, [this]() { setSelectedReviewDecision("needs-validation"); });
+    decisionMenu->addAction("Uncertain", this, [this]() { setSelectedReviewDecision("uncertain"); });
+    decisionMenu->addAction("Clear Decision", this, [this]() { setSelectedReviewDecision(QString()); });
     reviewMenu->addAction("Edit Note...", this, &MainWindow::editSelectedReviewNote);
 
     auto* helpMenu = menuBar()->addMenu("&Help");
@@ -490,6 +688,11 @@ void MainWindow::refreshPresetSelector() {
 }
 
 void MainWindow::syncUiFromSession() {
+    applyGenomeAssetsForSelectedGenome();
+    if (!workspace_.schema.isEmpty()) {
+        workspace_.session = session_;
+    }
+
     if (genomeCombo_ != nullptr) {
         genomeCombo_->blockSignals(true);
         genomeCombo_->clear();
@@ -517,10 +720,63 @@ void MainWindow::syncUiFromSession() {
     refreshTrackTable();
     refreshReadinessTable();
     refreshSampleInfoTable();
+    refreshGenomeAssetTable();
+    refreshVariantEvidenceTable();
     refreshReviewQueueTable();
     refreshFeatureTree();
     refreshRoadmapTable();
     refreshSummary();
+}
+
+void MainWindow::applyGenomeAssetsForSelectedGenome() {
+    const GenomeAssetDescriptor* referenceAsset = matchingGenomeAsset(session_, session_.genome, "reference");
+    const GenomeAssetDescriptor* annotationAsset = matchingGenomeAsset(session_, session_.genome, "annotation");
+
+    bool hasReferenceTrack = false;
+    bool hasAnnotationTrack = false;
+    for (TrackDescriptor& track : session_.tracks) {
+        if (track.source == "builtin://reference") {
+            hasReferenceTrack = true;
+            track.kind = "reference";
+            track.visibility = "always";
+            track.color = session_parsers::colorForTrackKind("reference");
+            track.name = referenceAsset == nullptr ? "Reference Sequence"
+                                                   : QString("Reference: %1").arg(referenceAsset->name);
+            track.expectedGenome = referenceAsset == nullptr ? QString() : referenceAsset->genomeId;
+        } else if (track.source == "builtin://genes") {
+            hasAnnotationTrack = true;
+            track.kind = "annotation";
+            track.visibility = "always";
+            track.color = session_parsers::colorForTrackKind("annotation");
+            track.name = annotationAsset == nullptr ? "RefSeq Genes"
+                                                    : QString("Annotations: %1").arg(annotationAsset->name);
+            track.expectedGenome = annotationAsset == nullptr ? QString() : annotationAsset->genomeId;
+        }
+    }
+
+    if (!hasReferenceTrack && referenceAsset != nullptr) {
+        TrackDescriptor referenceTrack;
+        referenceTrack.name = QString("Reference: %1").arg(referenceAsset->name);
+        referenceTrack.kind = "reference";
+        referenceTrack.source = "builtin://reference";
+        referenceTrack.visibility = "always";
+        referenceTrack.color = session_parsers::colorForTrackKind("reference");
+        referenceTrack.expectedGenome = referenceAsset->genomeId;
+        session_.tracks.prepend(referenceTrack);
+    }
+
+    if (!hasAnnotationTrack && annotationAsset != nullptr) {
+        TrackDescriptor annotationTrack;
+        annotationTrack.name = QString("Annotations: %1").arg(annotationAsset->name);
+        annotationTrack.kind = "annotation";
+        annotationTrack.source = "builtin://genes";
+        annotationTrack.visibility = "always";
+        annotationTrack.color = session_parsers::colorForTrackKind("annotation");
+        annotationTrack.expectedGenome = annotationAsset->genomeId;
+        const int insertIndex = hasReferenceTrack || referenceAsset != nullptr ? 1 : 0;
+        session_.tracks.insert(insertIndex > session_.tracks.size() ? session_.tracks.size() : insertIndex,
+                               annotationTrack);
+    }
 }
 
 void MainWindow::refreshSummary() {
@@ -550,9 +806,18 @@ void MainWindow::refreshSummary() {
     }
 
     int matchedTracks = 0;
+    int remoteTracks = 0;
+    int securedSources = 0;
     for (const TrackDescriptor& track : session_.tracks) {
         if (!track.sampleId.isEmpty()) {
             ++matchedTracks;
+        }
+        const QUrl trackUrl(track.source);
+        if (trackUrl.isValid() && !trackUrl.scheme().isEmpty() && !trackUrl.isLocalFile()) {
+            ++remoteTracks;
+            if (!track.authProfile.isEmpty() || !track.requestHeaders.isEmpty()) {
+                ++securedSources;
+            }
         }
     }
     int reviewedCount = 0;
@@ -565,14 +830,17 @@ void MainWindow::refreshSummary() {
     const QString presetSummary = activePresetName_.isEmpty() ? "All Tracks" : activePresetName_;
     const int sampleCount = workspace_.sampleInfo.rows.size();
     summaryLabel_->setText(
-        QString("Workspace: %1\nGenome: %2\nLocus: %3\nTracks: %4  |  Regions of interest: %5  |  Sample rows: %6  |  Matched tracks: %7\nReview queue: %8 item(s), %9 reviewed\nSession schema: %10  |  Readiness: %11  |  Preset: %12")
+        QString("Workspace: %1\nGenome: %2\nLocus: %3\nTracks: %4  |  Remote tracks: %5  |  Secured remotes: %6\nRegions of interest: %7  |  Sample rows: %8  |  Matched tracks: %9  |  Genome assets: %10\nReview queue: %11 item(s), %12 reviewed\nSession schema: %13  |  Readiness: %14  |  Preset: %15")
             .arg(workspaceSummary)
             .arg(session_.genome)
             .arg(lociSummary)
             .arg(session_.tracks.size())
+            .arg(remoteTracks)
+            .arg(securedSources)
             .arg(session_.rois.size())
             .arg(sampleCount)
             .arg(matchedTracks)
+            .arg(session_.genomeAssets.size())
             .arg(session_.reviewQueue.size())
             .arg(reviewedCount)
             .arg(session_.schema)
@@ -592,12 +860,21 @@ void MainWindow::refreshTrackTable() {
     trackTable_->setRowCount(visibleTracks.size());
     for (int row = 0; row < visibleTracks.size(); ++row) {
         const TrackDescriptor& track = visibleTracks.at(row);
+        const GenomeAssetDescriptor* linkedReferenceAsset =
+            track.source == "builtin://reference" ? matchingGenomeAsset(session_, session_.genome, "reference") : nullptr;
+        const GenomeAssetDescriptor* linkedAnnotationAsset =
+            track.source == "builtin://genes" ? matchingGenomeAsset(session_, session_.genome, "annotation") : nullptr;
+        const GenomeAssetDescriptor* linkedAsset =
+            linkedReferenceAsset != nullptr ? linkedReferenceAsset : linkedAnnotationAsset;
+        const QString displaySource =
+            linkedAsset == nullptr ? track.source : QString("%1 -> %2").arg(track.source, linkedAsset->source);
+
         auto* nameItem = new QTableWidgetItem(track.name);
         nameItem->setBackground(track.color);
         auto* kindItem = new QTableWidgetItem(track.kind);
         auto* groupItem = new QTableWidgetItem(track.group.isEmpty() ? "-" : track.group);
         auto* sampleItem = new QTableWidgetItem(track.sampleId.isEmpty() ? "-" : track.sampleId);
-        auto* sourceItem = new QTableWidgetItem(track.source);
+        auto* sourceItem = new QTableWidgetItem(displaySource);
         trackTable_->setItem(row, 0, nameItem);
         trackTable_->setItem(row, 1, kindItem);
         trackTable_->setItem(row, 2, groupItem);
@@ -675,6 +952,205 @@ void MainWindow::refreshSampleInfoTable() {
     sampleInfoTable_->resizeColumnsToContents();
 }
 
+void MainWindow::refreshGenomeAssetTable() {
+    if (genomeAssetTable_ == nullptr) {
+        return;
+    }
+
+    if (session_.genomeAssets.isEmpty()) {
+        genomeAssetTable_->setColumnCount(2);
+        genomeAssetTable_->setHorizontalHeaderLabels({"State", "Detail"});
+        genomeAssetTable_->setRowCount(1);
+        genomeAssetTable_->setItem(0, 0, new QTableWidgetItem("No genome assets"));
+        genomeAssetTable_->setItem(0, 1, new QTableWidgetItem("Open a case folder or manifest with custom genome assets to populate this view."));
+        return;
+    }
+
+    genomeAssetTable_->setColumnCount(5);
+    genomeAssetTable_->setHorizontalHeaderLabels({"Genome", "Kind", "Asset", "Source", "Access"});
+    genomeAssetTable_->setRowCount(session_.genomeAssets.size());
+
+    for (int row = 0; row < session_.genomeAssets.size(); ++row) {
+        const GenomeAssetDescriptor& asset = session_.genomeAssets.at(row);
+        QString access = "local";
+        if (!asset.authProfile.isEmpty()) {
+            access = asset.authProfile;
+        } else if (!asset.requestHeaders.isEmpty()) {
+            access = QString("%1 header(s)").arg(asset.requestHeaders.size());
+        } else {
+            const QUrl url(asset.source);
+            if (url.isValid() && !url.scheme().isEmpty() && !url.isLocalFile()) {
+                access = "remote";
+            }
+        }
+
+        auto* genomeItem = new QTableWidgetItem(asset.genomeId.isEmpty() ? "-" : asset.genomeId);
+        if (asset.genomeId == session_.genome) {
+            genomeItem->setBackground(QColor("#d8ead5"));
+        }
+        genomeAssetTable_->setItem(row, 0, genomeItem);
+        genomeAssetTable_->setItem(row, 1, new QTableWidgetItem(asset.kind.isEmpty() ? "-" : asset.kind));
+        genomeAssetTable_->setItem(row, 2, new QTableWidgetItem(asset.name.isEmpty() ? "Genome Asset" : asset.name));
+        genomeAssetTable_->setItem(row, 3, new QTableWidgetItem(asset.source));
+        genomeAssetTable_->setItem(row, 4, new QTableWidgetItem(access));
+    }
+    genomeAssetTable_->resizeColumnsToContents();
+}
+
+void MainWindow::refreshVariantEvidenceTable() {
+    if (variantEvidenceTable_ == nullptr) {
+        return;
+    }
+
+    auto showState = [this](const QString& state, const QString& detail) {
+        variantEvidenceTable_->clearContents();
+        variantEvidenceTable_->setColumnCount(2);
+        variantEvidenceTable_->setHorizontalHeaderLabels({"State", "Detail"});
+        variantEvidenceTable_->setRowCount(1);
+        variantEvidenceTable_->setItem(0, 0, new QTableWidgetItem(state));
+        variantEvidenceTable_->setItem(0, 1, new QTableWidgetItem(detail));
+        variantEvidenceTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+        variantEvidenceTable_->horizontalHeader()->setStretchLastSection(true);
+    };
+
+    WorkspaceState visibleWorkspace = workspace_;
+    visibleWorkspace.session = session_;
+    const QList<TrackDescriptor> visibleTracks =
+        session_parsers::tracksForPreset(visibleWorkspace, activePresetName_);
+
+    QList<TrackDescriptor> variantTracks;
+    for (const TrackDescriptor& track : visibleTracks) {
+        if (track.kind == "variant") {
+            variantTracks.append(track);
+        }
+    }
+
+    if (variantTracks.isEmpty()) {
+        showState("No variant tracks",
+                  "Load a VCF or VCF.gz track, or switch to a preset that includes variant evidence.");
+        return;
+    }
+
+    const QString locus = focusLocusForVariantEvidence(session_).trimmed();
+    if (!isCoordinateLocus(locus)) {
+        showState("Coordinate locus required",
+                  "Enter a locus like chr1:100-200 to inspect overlapping variant evidence.");
+        return;
+    }
+    const QString contig = coordinateContig(locus);
+
+    struct EvidenceRow {
+        QColor color;
+        QString track;
+        QString locus;
+        QString site;
+        QString change;
+        QString quality;
+        QString filter;
+        QString calls;
+    };
+
+    QList<EvidenceRow> rows;
+    for (const TrackDescriptor& track : variantTracks) {
+        const QJsonObject preview = requestVariantPreview(track.source, locus);
+        const bool ok = preview.value("ok").toBool(false);
+        const QString trackName = track.name.isEmpty() ? fileLabelForSource(track.source) : track.name;
+
+        if (!ok) {
+            EvidenceRow row;
+            row.color = track.color;
+            row.track = trackName;
+            row.locus = locus;
+            row.site = "-";
+            row.change = "-";
+            row.quality = "-";
+            row.filter = "Unavailable";
+            row.calls = preview.value("message").toString("Variant preview unavailable.");
+            rows.append(row);
+            continue;
+        }
+
+        const QJsonArray sites = preview.value("sites").toArray();
+        if (sites.isEmpty()) {
+            EvidenceRow row;
+            row.color = track.color;
+            row.track = trackName;
+            row.locus = locus;
+            row.site = locus;
+            row.change = "-";
+            row.quality = "-";
+            row.filter = "No call";
+            row.calls = preview.value("message").toString("No overlapping variant calls.");
+            rows.append(row);
+            continue;
+        }
+
+        for (const QJsonValue& value : sites) {
+            const QJsonObject site = value.toObject();
+            const int position = site.value("pos").toInt();
+            const int end = site.value("end").toInt(position);
+            const QString siteLabel = site.value("id").toString().trimmed().isEmpty()
+                                          ? (position > 0 ? QString("%1:%2-%3").arg(contig.isEmpty() ? "locus" : contig)
+                                                                                  .arg(position)
+                                                                                  .arg(end)
+                                                          : locus)
+                                          : site.value("id").toString().trimmed();
+
+            const QString reference = site.value("ref").toString().trimmed();
+            const QString alternate = site.value("alt").toString().trimmed();
+            const QString quality = site.value("qual").isDouble()
+                                        ? QString::number(site.value("qual").toDouble(), 'f', 2)
+                                        : "-";
+            const QString filter = site.value("filter").toString().trimmed().isEmpty()
+                                       ? "PASS"
+                                       : site.value("filter").toString().trimmed();
+            const QString siteLocus =
+                position > 0 ? QString("%1:%2-%3").arg(contig.isEmpty() ? "locus" : contig).arg(position).arg(end)
+                             : locus;
+
+            EvidenceRow row;
+            row.color = track.color;
+            row.track = trackName;
+            row.locus = siteLocus;
+            row.site = siteLabel;
+            row.change = reference.isEmpty() && alternate.isEmpty() ? "-" : QString("%1>%2").arg(reference, alternate);
+            row.quality = quality;
+            row.filter = filter;
+            row.calls = summarizeVariantCalls(site.value("sample_calls").toArray(),
+                                              site.value("alternate_samples").toInt(),
+                                              site.value("called_samples").toInt());
+            rows.append(row);
+        }
+    }
+
+    variantEvidenceTable_->clearContents();
+    variantEvidenceTable_->setColumnCount(6);
+    variantEvidenceTable_->setHorizontalHeaderLabels({"Track", "Site", "Change", "Quality", "Filter", "Calls"});
+    variantEvidenceTable_->setRowCount(rows.size());
+    for (int rowIndex = 0; rowIndex < rows.size(); ++rowIndex) {
+        const EvidenceRow& row = rows.at(rowIndex);
+        auto* trackItem = new QTableWidgetItem(row.track);
+        const QString reviewLabel = row.site != row.locus && !row.site.isEmpty() && row.site != "-"
+                                        ? row.site
+                                        : (row.change != "-" && !row.change.isEmpty() ? row.change : "Variant Review");
+        if (row.color.isValid()) {
+            trackItem->setBackground(row.color);
+        }
+        auto* siteItem = new QTableWidgetItem(row.site);
+        trackItem->setData(Qt::UserRole, row.locus);
+        trackItem->setData(Qt::UserRole + 1, reviewLabel);
+        siteItem->setData(Qt::UserRole, row.locus);
+        siteItem->setData(Qt::UserRole + 1, reviewLabel);
+        variantEvidenceTable_->setItem(rowIndex, 0, trackItem);
+        variantEvidenceTable_->setItem(rowIndex, 1, siteItem);
+        variantEvidenceTable_->setItem(rowIndex, 2, new QTableWidgetItem(row.change));
+        variantEvidenceTable_->setItem(rowIndex, 3, new QTableWidgetItem(row.quality));
+        variantEvidenceTable_->setItem(rowIndex, 4, new QTableWidgetItem(row.filter));
+        variantEvidenceTable_->setItem(rowIndex, 5, new QTableWidgetItem(row.calls));
+    }
+    variantEvidenceTable_->resizeColumnsToContents();
+}
+
 void MainWindow::refreshReviewQueueTable() {
     if (reviewQueueTable_ == nullptr) {
         return;
@@ -682,29 +1158,41 @@ void MainWindow::refreshReviewQueueTable() {
 
     if (session_.reviewQueue.isEmpty()) {
         reviewQueueTable_->setRowCount(1);
+        reviewQueueTable_->setColumnCount(5);
+        reviewQueueTable_->setHorizontalHeaderLabels({"Locus", "Label", "Status", "Decision", "Note"});
         reviewQueueTable_->setItem(0, 0, new QTableWidgetItem("No review items"));
         reviewQueueTable_->setItem(0, 1, new QTableWidgetItem("Use Review -> Add Current Locus to Queue or add ROIs to seed the queue."));
         reviewQueueTable_->setItem(0, 2, new QTableWidgetItem("-"));
         reviewQueueTable_->setItem(0, 3, new QTableWidgetItem("-"));
+        reviewQueueTable_->setItem(0, 4, new QTableWidgetItem("-"));
         return;
     }
 
+    reviewQueueTable_->setColumnCount(5);
+    reviewQueueTable_->setHorizontalHeaderLabels({"Locus", "Label", "Status", "Decision", "Note"});
     reviewQueueTable_->setRowCount(session_.reviewQueue.size());
     for (int row = 0; row < session_.reviewQueue.size(); ++row) {
         const ReviewItem& item = session_.reviewQueue.at(row);
         auto* locusItem = new QTableWidgetItem(item.locus);
         auto* labelItem = new QTableWidgetItem(item.label.isEmpty() ? "Review Item" : item.label);
         auto* statusItem = new QTableWidgetItem(item.status.isEmpty() ? "pending" : item.status);
+        auto* decisionItem =
+            new QTableWidgetItem(item.decision.isEmpty() ? "-" : reviewDecisionDisplay(item.decision));
         auto* noteItem = new QTableWidgetItem(item.note.isEmpty() ? "-" : item.note);
         if (item.status == "reviewed") {
             statusItem->setBackground(QColor("#d8ead5"));
         } else if (item.status == "follow-up") {
             statusItem->setBackground(QColor("#f6e6c8"));
         }
+        const QColor decisionColor = reviewDecisionColor(item.decision);
+        if (decisionColor.isValid()) {
+            decisionItem->setBackground(decisionColor);
+        }
         reviewQueueTable_->setItem(row, 0, locusItem);
         reviewQueueTable_->setItem(row, 1, labelItem);
         reviewQueueTable_->setItem(row, 2, statusItem);
-        reviewQueueTable_->setItem(row, 3, noteItem);
+        reviewQueueTable_->setItem(row, 3, decisionItem);
+        reviewQueueTable_->setItem(row, 4, noteItem);
     }
 }
 
@@ -776,6 +1264,10 @@ void MainWindow::loadTrackDescriptor(const QString& source, bool fromUrl) {
 
     syncWorkspaceState();
     syncUiFromSession();
+    if (variantEvidenceDock_ != nullptr && track.kind == "variant") {
+        variantEvidenceDock_->show();
+        variantEvidenceDock_->raise();
+    }
     appendActivity(QString("Loaded %1 track from %2").arg(track.kind, source));
     statusBar()->showMessage(QString("Loaded %1").arg(track.name), 2500);
 }
@@ -997,6 +1489,84 @@ void MainWindow::jumpToSelectedReviewItem() {
     navigateToReviewRow(row);
 }
 
+void MainWindow::queueSelectedVariantEvidence() {
+    if (variantEvidenceTable_ == nullptr || variantEvidenceTable_->columnCount() < 6) {
+        return;
+    }
+
+    const int row = variantEvidenceTable_->currentRow();
+    if (row < 0) {
+        return;
+    }
+
+    QTableWidgetItem* siteItem = variantEvidenceTable_->item(row, 1);
+    QTableWidgetItem* trackItem = variantEvidenceTable_->item(row, 0);
+    QTableWidgetItem* filterItem = variantEvidenceTable_->item(row, 4);
+    if (siteItem == nullptr || trackItem == nullptr) {
+        return;
+    }
+
+    const QString filterState = filterItem == nullptr ? QString() : filterItem->text().trimmed();
+    if (filterState == "Unavailable" || filterState == "No call" || siteItem->text().trimmed() == "-") {
+        statusBar()->showMessage("Only concrete variant sites can be added to the review queue", 2500);
+        return;
+    }
+
+    const QString locus = siteItem->data(Qt::UserRole).toString().trimmed();
+    QString label = siteItem->data(Qt::UserRole + 1).toString().trimmed();
+    if (locus.isEmpty()) {
+        return;
+    }
+    if (label.isEmpty()) {
+        label = "Variant Review";
+    }
+
+    for (int index = 0; index < session_.reviewQueue.size(); ++index) {
+        if (session_.reviewQueue.at(index).locus != locus) {
+            continue;
+        }
+
+        if (reviewQueueTable_ != nullptr) {
+            reviewQueueTable_->setCurrentCell(index, 0);
+        }
+        session_.multiLocus = false;
+        session_.loci = QStringList({locus});
+        session_.locus = locus;
+        syncWorkspaceState();
+        syncUiFromSession();
+        if (reviewQueueTable_ != nullptr) {
+            reviewQueueTable_->setCurrentCell(index, 0);
+        }
+        if (reviewDock_ != nullptr) {
+            reviewDock_->show();
+            reviewDock_->raise();
+        }
+        statusBar()->showMessage("Variant evidence already exists in the review queue", 2500);
+        return;
+    }
+
+    ReviewItem item;
+    item.locus = locus;
+    item.label = label;
+    item.status = "pending";
+    session_.reviewQueue.append(item);
+    session_.multiLocus = false;
+    session_.loci = QStringList({locus});
+    session_.locus = locus;
+
+    syncWorkspaceState();
+    syncUiFromSession();
+    if (reviewQueueTable_ != nullptr) {
+        reviewQueueTable_->setCurrentCell(session_.reviewQueue.size() - 1, 0);
+    }
+    if (reviewDock_ != nullptr) {
+        reviewDock_->show();
+        reviewDock_->raise();
+    }
+    appendActivity(QString("Queued variant evidence %1 at %2").arg(label, locus));
+    statusBar()->showMessage("Variant evidence added to review queue", 2500);
+}
+
 void MainWindow::markSelectedReviewItem(const QString& status) {
     if (reviewQueueTable_ == nullptr) {
         return;
@@ -1029,6 +1599,30 @@ void MainWindow::markSelectedReviewItem(const QString& status) {
     }
 
     statusBar()->showMessage(QString("Review item marked %1").arg(status), 2500);
+}
+
+void MainWindow::setSelectedReviewDecision(const QString& decision) {
+    if (reviewQueueTable_ == nullptr) {
+        return;
+    }
+
+    const int row = reviewQueueTable_->currentRow();
+    if (row < 0 || row >= session_.reviewQueue.size()) {
+        return;
+    }
+
+    session_.reviewQueue[row].decision = reviewDecisionDisplay(decision);
+    syncWorkspaceState();
+    syncUiFromSession();
+    if (reviewQueueTable_ != nullptr) {
+        reviewQueueTable_->setCurrentCell(row, 0);
+    }
+
+    const QString display = session_.reviewQueue.at(row).decision.isEmpty()
+                                ? "cleared"
+                                : session_.reviewQueue.at(row).decision;
+    appendActivity(QString("Set decision for %1 to %2").arg(session_.reviewQueue.at(row).locus, display));
+    statusBar()->showMessage(QString("Decision %1").arg(display), 2500);
 }
 
 void MainWindow::editSelectedReviewNote() {
@@ -1090,6 +1684,7 @@ void MainWindow::saveSession() {
 void MainWindow::applyTrackPreset(const QString& presetName) {
     activePresetName_ = presetName;
     refreshTrackTable();
+    refreshVariantEvidenceTable();
     refreshSummary();
     if (!presetName.isEmpty()) {
         statusBar()->showMessage(QString("Applied preset %1").arg(presetName), 2500);
@@ -1117,6 +1712,17 @@ void MainWindow::openCaseFolder() {
     }
     if (sampleInfoDock_ != nullptr && !workspace_.sampleInfo.headers.isEmpty()) {
         sampleInfoDock_->show();
+    }
+    if (genomeAssetsDock_ != nullptr && !session_.genomeAssets.isEmpty()) {
+        genomeAssetsDock_->show();
+    }
+    if (variantEvidenceDock_ != nullptr) {
+        for (const TrackDescriptor& track : session_.tracks) {
+            if (track.kind == "variant") {
+                variantEvidenceDock_->show();
+                break;
+            }
+        }
     }
 }
 
@@ -1147,6 +1753,17 @@ void MainWindow::openCaseManifest() {
     if (sampleInfoDock_ != nullptr && !workspace_.sampleInfo.headers.isEmpty()) {
         sampleInfoDock_->show();
     }
+    if (genomeAssetsDock_ != nullptr && !session_.genomeAssets.isEmpty()) {
+        genomeAssetsDock_->show();
+    }
+    if (variantEvidenceDock_ != nullptr) {
+        for (const TrackDescriptor& track : session_.tracks) {
+            if (track.kind == "variant") {
+                variantEvidenceDock_->show();
+                break;
+            }
+        }
+    }
 }
 
 void MainWindow::openSession() {
@@ -1170,6 +1787,17 @@ void MainWindow::openSession() {
         syncUiFromSession();
         appendActivity(QString("Imported IGV XML session from %1").arg(fileName));
         statusBar()->showMessage("IGV XML session imported", 2500);
+        if (genomeAssetsDock_ != nullptr && !session_.genomeAssets.isEmpty()) {
+            genomeAssetsDock_->show();
+        }
+        if (variantEvidenceDock_ != nullptr) {
+            for (const TrackDescriptor& track : session_.tracks) {
+                if (track.kind == "variant") {
+                    variantEvidenceDock_->show();
+                    break;
+                }
+            }
+        }
         return;
     }
 
@@ -1191,6 +1819,17 @@ void MainWindow::openSession() {
     syncUiFromSession();
     appendActivity(QString("Opened session from %1").arg(fileName));
     statusBar()->showMessage("Session opened", 2500);
+    if (genomeAssetsDock_ != nullptr && !session_.genomeAssets.isEmpty()) {
+        genomeAssetsDock_->show();
+    }
+    if (variantEvidenceDock_ != nullptr) {
+        for (const TrackDescriptor& track : session_.tracks) {
+            if (track.kind == "variant") {
+                variantEvidenceDock_->show();
+                break;
+            }
+        }
+    }
 }
 
 void MainWindow::loadTracksFromFiles() {

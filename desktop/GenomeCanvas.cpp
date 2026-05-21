@@ -53,6 +53,34 @@ struct ParsedAlignmentPreview {
     QList<PreviewJunctionArc> junctions;
 };
 
+struct PreviewSampleCallLabel {
+    QString sample;
+    QString genotype;
+};
+
+struct PreviewVariantSite {
+    qint64 pos = 0;
+    qint64 end = 0;
+    QString id;
+    QString reference;
+    QString alternate;
+    double quality = 0.0;
+    bool hasQuality = false;
+    QString filter;
+    int calledSamples = 0;
+    int alternateSamples = 0;
+    QList<PreviewSampleCallLabel> sampleCalls;
+};
+
+struct ParsedVariantPreview {
+    bool ok = false;
+    QString message;
+    int siteCount = 0;
+    int sampleCount = 0;
+    double maxQuality = 0.0;
+    QList<PreviewVariantSite> sites;
+};
+
 QStringList visibleLoci(const SessionState& state) {
     if (state.multiLocus && !state.loci.isEmpty()) {
         return state.loci;
@@ -187,6 +215,18 @@ QJsonObject requestAlignmentPreview(const QString& source, const QString& locus)
     return document.isObject() ? document.object() : QJsonObject();
 }
 
+QJsonObject requestVariantPreview(const QString& source, const QString& locus) {
+    const QByteArray sourceUtf8 = source.toUtf8();
+    const QByteArray locusUtf8 = locus.toUtf8();
+    const char* response = igv_variant_preview_json(sourceUtf8.constData(), locusUtf8.constData());
+    if (response == nullptr) {
+        return {};
+    }
+
+    const QJsonDocument document = QJsonDocument::fromJson(QByteArray(response));
+    return document.isObject() ? document.object() : QJsonObject();
+}
+
 ParsedAlignmentPreview parseAlignmentPreview(const QJsonObject& object) {
     ParsedAlignmentPreview preview;
     preview.ok = object.value("ok").toBool(false);
@@ -218,6 +258,46 @@ ParsedAlignmentPreview parseAlignmentPreview(const QJsonObject& object) {
         junction.count = junctionObject.value("count").toInt();
         if (junction.end >= junction.start) {
             preview.junctions.append(junction);
+        }
+    }
+
+    return preview;
+}
+
+ParsedVariantPreview parseVariantPreview(const QJsonObject& object) {
+    ParsedVariantPreview preview;
+    preview.ok = object.value("ok").toBool(false);
+    preview.message = object.value("message").toString().trimmed();
+    preview.siteCount = object.value("site_count").toInt();
+    preview.sampleCount = object.value("sample_count").toInt();
+    preview.maxQuality = object.value("max_quality").toDouble();
+
+    for (const QJsonValue& value : object.value("sites").toArray()) {
+        const QJsonObject siteObject = value.toObject();
+        PreviewVariantSite site;
+        site.pos = siteObject.value("pos").toVariant().toLongLong();
+        site.end = siteObject.value("end").toVariant().toLongLong();
+        site.id = siteObject.value("id").toString().trimmed();
+        site.reference = siteObject.value("ref").toString().trimmed();
+        site.alternate = siteObject.value("alt").toString().trimmed();
+        site.hasQuality = !siteObject.value("qual").isNull();
+        site.quality = siteObject.value("qual").toDouble();
+        site.filter = siteObject.value("filter").toString().trimmed();
+        site.calledSamples = siteObject.value("called_samples").toInt();
+        site.alternateSamples = siteObject.value("alternate_samples").toInt();
+
+        for (const QJsonValue& sampleValue : siteObject.value("sample_calls").toArray()) {
+            const QJsonObject sampleObject = sampleValue.toObject();
+            PreviewSampleCallLabel call;
+            call.sample = sampleObject.value("sample").toString().trimmed();
+            call.genotype = sampleObject.value("genotype").toString().trimmed();
+            if (!call.sample.isEmpty() || !call.genotype.isEmpty()) {
+                site.sampleCalls.append(call);
+            }
+        }
+
+        if (site.pos > 0) {
+            preview.sites.append(site);
         }
     }
 
@@ -408,6 +488,96 @@ void drawAlignmentTrackGlyphs(QPainter& painter,
     }
 }
 
+void drawVariantTrackGlyphs(QPainter& painter,
+                           const QRectF& lane,
+                           const ParsedInterval& panelInterval,
+                           const QJsonObject* previewObject) {
+    if (!panelInterval.valid) {
+        drawLaneMessage(painter, lane, "Enter a coordinate locus to inspect variant calls");
+        return;
+    }
+
+    ParsedVariantPreview preview;
+    const bool hasPreview = previewObject != nullptr && !previewObject->isEmpty();
+    if (hasPreview) {
+        preview = parseVariantPreview(*previewObject);
+    }
+
+    if (hasPreview && !preview.ok) {
+        drawLaneMessage(painter,
+                        lane,
+                        preview.message.isEmpty() ? "Real variant preview is unavailable for this source."
+                                                  : preview.message);
+        return;
+    }
+
+    const QRectF content = lane.adjusted(10.0, 6.0, -10.0, -6.0);
+    const qreal baseline = content.bottom() - 3.0;
+    const qreal contentWidth = content.width();
+
+    painter.setPen(QPen(QColor(255, 255, 255, 190), 1.5));
+    painter.drawLine(QPointF(content.left(), baseline), QPointF(content.right(), baseline));
+
+    if (!hasPreview || !preview.ok) {
+        for (int i = 0; i < 6; ++i) {
+            const qreal x = content.left() + 12.0 + (i * contentWidth / 7.0);
+            painter.drawLine(QPointF(x, baseline), QPointF(x, content.top() + 6.0 + (i % 2) * 4.0));
+        }
+        return;
+    }
+
+    if (preview.siteCount == 0) {
+        drawLaneMessage(painter, lane, "No overlapping variant calls in the local VCF preview");
+        return;
+    }
+
+    const qreal markerBandTop = content.top() + 10.0;
+    const qreal markerBandHeight = std::max(12.0, baseline - markerBandTop - 20.0);
+    for (int siteIndex = 0; siteIndex < preview.sites.size(); ++siteIndex) {
+        const PreviewVariantSite& site = preview.sites.at(siteIndex);
+        const qreal x = projectCoordinate(site.pos, panelInterval, content.left(), contentWidth);
+        const qreal normalizedQual =
+            preview.maxQuality > 0.0 && site.hasQuality ? std::clamp(site.quality / preview.maxQuality, 0.15, 1.0)
+                                                        : 0.45;
+        const qreal stemTop = baseline - markerBandHeight * normalizedQual;
+        const qreal radius = 3.5 + std::min(4.0, site.alternateSamples * 0.8);
+
+        painter.setPen(QPen(QColor(255, 255, 255, 185), 1.3));
+        painter.drawLine(QPointF(x, baseline), QPointF(x, stemTop));
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(site.alternateSamples > 0 ? QColor(255, 244, 225, 215) : QColor(255, 255, 255, 175));
+        painter.drawEllipse(QPointF(x, stemTop), radius, radius);
+    }
+
+    painter.setPen(QColor(255, 255, 255, 205));
+    const QString metrics =
+        preview.sampleCount > 0 ? QString("%1 sites | %2 samples").arg(preview.siteCount).arg(preview.sampleCount)
+                                : QString("%1 sites").arg(preview.siteCount);
+    painter.drawText(content.adjusted(0.0, 0.0, -2.0, -content.height() + 12.0),
+                     Qt::AlignRight | Qt::AlignTop | Qt::TextSingleLine,
+                     metrics);
+
+    const int detailCount = std::min(2, preview.sites.size());
+    qreal detailTop = content.top() + 2.0;
+    for (int index = 0; index < detailCount; ++index) {
+        const PreviewVariantSite& site = preview.sites.at(index);
+        QString label = site.id.isEmpty() ? QString("%1:%2").arg(panelInterval.contig).arg(site.pos) : site.id;
+        label += QString(" %1>%2").arg(site.reference, site.alternate);
+        if (site.alternateSamples > 0) {
+            label += QString("  %1 alt").arg(site.alternateSamples);
+        }
+        if (!site.sampleCalls.isEmpty()) {
+            const PreviewSampleCallLabel& firstCall = site.sampleCalls.first();
+            label += QString("  %1 %2").arg(firstCall.sample, firstCall.genotype);
+        }
+
+        painter.drawText(QRectF(content.left() + 2.0, detailTop, content.width() - 72.0, 12.0),
+                         Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine,
+                         label);
+        detailTop += 12.0;
+    }
+}
+
 void drawTrackGlyphs(QPainter& painter,
                      const QRectF& lane,
                      const TrackDescriptor& track,
@@ -431,13 +601,7 @@ void drawTrackGlyphs(QPainter& painter,
             painter.drawPath(arc);
         }
     } else if (track.kind == "variant") {
-        painter.setPen(QPen(QColor(255, 255, 255, 190), 1.5));
-        const qreal baseline = lane.bottom() - 4.0;
-        painter.drawLine(QPointF(lane.left() + 8.0, baseline), QPointF(lane.right() - 8.0, baseline));
-        for (int i = 0; i < 6; ++i) {
-            const qreal x = lane.left() + 18.0 + (i * lane.width() / 7.0);
-            painter.drawLine(QPointF(x, baseline), QPointF(x, lane.top() + 7.0 + (i % 2) * 4.0));
-        }
+        drawVariantTrackGlyphs(painter, lane, panelInterval, previewObject);
     } else if (track.kind == "quantitative") {
         painter.setPen(Qt::NoPen);
         painter.setBrush(QColor(255, 255, 255, 180));
@@ -501,6 +665,7 @@ GenomeCanvas::GenomeCanvas(QWidget* parent) : QWidget(parent) {
 void GenomeCanvas::setSessionState(const SessionState& state) {
     state_ = state;
     refreshAlignmentPreviews();
+    refreshVariantPreviews();
     update();
 }
 
@@ -526,6 +691,27 @@ void GenomeCanvas::refreshAlignmentPreviews() {
 
             alignmentPreviews_.insert(alignmentPreviewKey(track.source, locus),
                                       requestAlignmentPreview(track.source, locus));
+        }
+    }
+}
+
+void GenomeCanvas::refreshVariantPreviews() {
+    variantPreviews_.clear();
+
+    const QStringList loci = visibleLoci(state_);
+    for (const QString& locus : loci) {
+        const ParsedInterval panelInterval = parseInterval(locus);
+        if (!panelInterval.valid) {
+            continue;
+        }
+
+        for (const TrackDescriptor& track : state_.tracks) {
+            if (track.kind != "variant" || track.source.trimmed().isEmpty()) {
+                continue;
+            }
+
+            variantPreviews_.insert(alignmentPreviewKey(track.source, locus),
+                                    requestVariantPreview(track.source, locus));
         }
     }
 }
@@ -650,7 +836,12 @@ void GenomeCanvas::paintEvent(QPaintEvent* event) {
             const TrackDescriptor& track = state_.tracks.at(trackIndex);
             const QRectF lane(panelRect.left() + 14.0, laneTop, panelRect.width() - 28.0, laneHeight);
             const QString previewKey = alignmentPreviewKey(track.source, panelLocus);
-            QJsonObject previewObject = alignmentPreviews_.value(previewKey);
+            QJsonObject previewObject;
+            if (track.kind == "alignment") {
+                previewObject = alignmentPreviews_.value(previewKey);
+            } else if (track.kind == "variant") {
+                previewObject = variantPreviews_.value(previewKey);
+            }
             const QJsonObject* preview = previewObject.isEmpty() ? nullptr : &previewObject;
 
             painter.setPen(Qt::NoPen);

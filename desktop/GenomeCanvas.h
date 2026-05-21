@@ -17,7 +17,9 @@ protected:
 
 private:
     void refreshAlignmentPreviews();
+    void refreshVariantPreviews();
 
     SessionState state_;
     QHash<QString, QJsonObject> alignmentPreviews_;
+    QHash<QString, QJsonObject> variantPreviews_;
 };

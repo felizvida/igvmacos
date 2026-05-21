@@ -6,6 +6,7 @@ This workspace contains a source-backed feature inventory for IGV Desktop plus a
 
 - [docs/igv-desktop-feature-inventory.md](/Users/liux17/codex/igv/docs/igv-desktop-feature-inventory.md) summarizes the real IGV Desktop feature surface from official documentation and maps it into a native rewrite plan.
 - [docs/igv-parity-backlog.md](/Users/liux17/codex/igv/docs/igv-parity-backlog.md) ranks the remaining IGV Desktop parity gaps into `P0`, `P1`, and `P2` implementation tracks.
+- [docs/switchability-implementation-backlog.md](/Users/liux17/codex/igv/docs/switchability-implementation-backlog.md) converts the roadmap into concrete epics, repo ownership lanes, milestone exit criteria, and test gates for the first switchable workflow.
 - A Rust static library exposes the feature catalog, roadmap, notes, and a starter session schema.
 - A Qt macOS desktop app provides a native shell with session JSON import/export, local file and URL track loading, locus parsing, ROI overlays, and snapshot export.
 
@@ -15,7 +16,9 @@ This workspace contains a source-backed feature inventory for IGV Desktop plus a
 - Genome selection and locus entry.
 - Multi-locus preview mode.
 - Track inventory with simple kind inference from file extensions.
-- Alignment-track visibility windows with real local `SAM` preview summaries for coverage, overlapping reads, and splice junctions.
+- Alignment-track visibility windows with real local `SAM` and local indexed `BAM + .bai` preview summaries for coverage, overlapping reads, and splice junctions.
+- Variant-track previews with real local `VCF`, local indexed `VCF.gz + .tbi`, and fallback local `VCF.gz` site summaries, sample counts, and genotype snippets.
+- Variant Evidence dock that lists overlapping sites, filters, quality, and carrier summaries for the active locus and preset.
 - Region-of-interest overlays.
 - Snapshot export as PNG.
 - Session save/open using a native JSON schema.
@@ -25,6 +28,7 @@ This workspace contains a source-backed feature inventory for IGV Desktop plus a
 - Sample metadata table parsing for TSV, CSV, TXT, and TAB files with `sample`, `attribute`, or `metadata` naming.
 - Sample-to-track matching with cohort presets like `Matched Samples`, `Tumor`, `Normal`, and `Tumor vs Normal`.
 - Review queue workflow with locus/ROI seeding, status tracking, notes, and jump-to-locus navigation.
+- Structured review decisions like `Somatic`, `Germline`, `Artifact`, and `Needs Validation`, plus double-click evidence queueing from the variant table.
 - Review packet export as Markdown plus a paired PNG snapshot for case handoff.
 - HTML review report export with auto-captured per-locus snapshots for the whole queue.
 

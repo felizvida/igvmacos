@@ -40,10 +40,13 @@ private:
     void refreshTrackTable();
     void refreshReadinessTable();
     void refreshSampleInfoTable();
+    void refreshGenomeAssetTable();
+    void refreshVariantEvidenceTable();
     void refreshReviewQueueTable();
     void refreshFeatureTree();
     void refreshRoadmapTable();
     void appendActivity(const QString& message);
+    void applyGenomeAssetsForSelectedGenome();
     void loadTrackDescriptor(const QString& source, bool fromUrl);
     QString inferTrackKind(const QString& source) const;
     QColor colorForKind(const QString& kind) const;
@@ -59,7 +62,9 @@ private:
     void jumpToNextReviewItem();
     void jumpToNextPendingReviewItem();
     void jumpToSelectedReviewItem();
+    void queueSelectedVariantEvidence();
     void markSelectedReviewItem(const QString& status);
+    void setSelectedReviewDecision(const QString& decision);
     void editSelectedReviewNote();
     void saveSession();
     void applyTrackPreset(const QString& presetName);
@@ -91,6 +96,8 @@ private:
     QTableWidget* trackTable_ = nullptr;
     QTableWidget* readinessTable_ = nullptr;
     QTableWidget* sampleInfoTable_ = nullptr;
+    QTableWidget* genomeAssetTable_ = nullptr;
+    QTableWidget* variantEvidenceTable_ = nullptr;
     QTableWidget* reviewQueueTable_ = nullptr;
     QTreeWidget* featureTree_ = nullptr;
     QTableWidget* roadmapTable_ = nullptr;
@@ -100,6 +107,8 @@ private:
     QDockWidget* featureDock_ = nullptr;
     QDockWidget* readinessDock_ = nullptr;
     QDockWidget* sampleInfoDock_ = nullptr;
+    QDockWidget* genomeAssetsDock_ = nullptr;
+    QDockWidget* variantEvidenceDock_ = nullptr;
     QDockWidget* reviewDock_ = nullptr;
     QString activePresetName_;
 };

@@ -30,6 +30,7 @@ endif()
 
 find_package(QT NAMES Qt6 Qt5 REQUIRED COMPONENTS Widgets)
 find_package(Qt${QT_VERSION_MAJOR} REQUIRED COMPONENTS Widgets)
+find_package(ZLIB REQUIRED)
 
 set(RUST_BUILD_ARGS)
 set(RUST_PROFILE "debug")
@@ -92,6 +93,7 @@ target_include_directories(igv_native_desktop PRIVATE "${CMAKE_SOURCE_DIR}/deskt
 
 target_link_libraries(igv_native_desktop PRIVATE
   Qt${QT_VERSION_MAJOR}::Widgets
+  ZLIB::ZLIB
   "${RUST_LIB_PATH}"
 )
 

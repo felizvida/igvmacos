@@ -5,6 +5,22 @@
 #include <QString>
 #include <QStringList>
 
+struct RequestHeader {
+    QString name;
+    QString value;
+};
+
+struct GenomeAssetDescriptor {
+    QString genomeId;
+    QString name;
+    QString kind;
+    QString source;
+    QString indexSource;
+    QString authProfile;
+    QList<RequestHeader> requestHeaders;
+    bool requiresIndex = false;
+};
+
 struct TrackDescriptor {
     QString name;
     QString kind;
@@ -16,6 +32,8 @@ struct TrackDescriptor {
     QString expectedGenome;
     QString group;
     QString sampleId;
+    QString authProfile;
+    QList<RequestHeader> requestHeaders;
     QString experimentType;
     int visibilityWindowKb = 0;
     bool showCoverageTrack = false;
@@ -33,6 +51,7 @@ struct ReviewItem {
     QString locus;
     QString label;
     QString status;
+    QString decision;
     QString note;
 };
 
@@ -42,6 +61,7 @@ struct SessionState {
     QString locus;
     QStringList genomes;
     QStringList loci;
+    QList<GenomeAssetDescriptor> genomeAssets;
     QList<RoiDescriptor> rois;
     QList<ReviewItem> reviewQueue;
     QList<TrackDescriptor> tracks;

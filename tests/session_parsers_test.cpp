@@ -84,6 +84,15 @@ const TrackDescriptor* findTrackBySuffix(const QList<TrackDescriptor>& tracks, c
     return nullptr;
 }
 
+const GenomeAssetDescriptor* findGenomeAssetByName(const QList<GenomeAssetDescriptor>& assets, const QString& name) {
+    for (const GenomeAssetDescriptor& asset : assets) {
+        if (asset.name == name) {
+            return &asset;
+        }
+    }
+    return nullptr;
+}
+
 const CohortPreset* findPresetByName(const QList<CohortPreset>& presets, const QString& name) {
     for (const CohortPreset& preset : presets) {
         if (preset.name == name) {
@@ -191,6 +200,7 @@ bool testLoadNativeSessionSeedsReviewQueue() {
     QJsonObject seededItem;
     seededItem.insert("locus", "chr7:140453130-140453150");
     seededItem.insert("status", "follow-up");
+    seededItem.insert("decision", "somatic");
     seededItem.insert("note", "Needs manual confirmation");
     reviewQueue.append(seededItem);
 
@@ -198,6 +208,7 @@ bool testLoadNativeSessionSeedsReviewQueue() {
     manualItem.insert("locus", "chr17:7674220-7674220");
     manualItem.insert("label", "TP53 review");
     manualItem.insert("status", "reviewed");
+    manualItem.insert("decision", "artifact");
     reviewQueue.append(manualItem);
     object.insert("review_queue", reviewQueue);
 
@@ -210,13 +221,15 @@ bool testLoadNativeSessionSeedsReviewQueue() {
            expectTrue(roiItem != nullptr, "ROI-backed review items should be present") &&
            expectEqual(roiItem->label, "EGFR hotspot", "ROI labels should seed review item labels") &&
            expectEqual(roiItem->status, "follow-up", "explicit review status should be preserved for matching loci") &&
+           expectEqual(roiItem->decision, "Somatic", "explicit review decisions should be preserved for matching loci") &&
            expectEqual(roiItem->note, "Needs manual confirmation", "explicit review notes should be preserved for matching loci") &&
            expectTrue(locusItem != nullptr, "visible loci should seed pending review items") &&
            expectEqual(locusItem->label, "Review Locus", "locus-seeded review items should get a default label") &&
            expectEqual(locusItem->status, "pending", "locus-seeded review items should default to pending") &&
            expectTrue(manualReviewItem != nullptr, "explicit review-only loci should be retained") &&
            expectEqual(manualReviewItem->label, "TP53 review", "manual review labels should be preserved") &&
-           expectEqual(manualReviewItem->status, "reviewed", "manual review status should be preserved");
+           expectEqual(manualReviewItem->status, "reviewed", "manual review status should be preserved") &&
+           expectEqual(manualReviewItem->decision, "Artifact", "manual review decisions should be preserved");
 }
 
 bool testLoadIgvXmlSessionImportsTracksAndRois() {
@@ -379,6 +392,152 @@ bool testLoadCaseManifestBuildsWorkspaceReadiness() {
                       "case manifest readiness should flag missing sample metadata");
 }
 
+bool testLoadCaseManifestParsesRemoteAccessAndGenomeAssets() {
+    QTemporaryDir tempDir;
+    if (!expectTrue(tempDir.isValid(), "temporary directory should be created")) {
+        return false;
+    }
+
+    QDir dir(tempDir.path());
+    dir.mkpath("reference");
+    if (!expectTrue(writeTextFile(dir.filePath("reference/custom.fa"), ">chr1\nACGT\n"),
+                    "custom reference fixture should be written")) {
+        return false;
+    }
+    if (!expectTrue(writeTextFile(dir.filePath("reference/custom.fa.fai"), "chr1\t4\t6\t4\t5\n"),
+                    "custom reference index fixture should be written")) {
+        return false;
+    }
+
+    const QString manifestPath = dir.filePath("remote-access.case.json");
+    const QByteArray manifest = R"({
+  "schema": "igv-native-case/v1",
+  "title": "Remote Access Review",
+  "session": {
+    "genome": "T2T-CHM13v2",
+    "tracks": [
+      {
+        "name": "Remote Variants",
+        "source": "https://example.org/cases/review.vcf.gz",
+        "index_source": "https://example.org/cases/review.vcf.gz.tbi",
+        "auth_profile": "signed-url",
+        "request_headers": [
+          { "name": "Authorization", "value": "Bearer secret-token" },
+          { "name": "X-Study", "value": "pilot-12" }
+        ]
+      }
+    ]
+  },
+  "genome_assets": [
+    {
+      "genome": "T2T-CHM13v2",
+      "name": "T2T Reference",
+      "kind": "reference",
+      "source": "reference/custom.fa",
+      "index_source": "reference/custom.fa.fai"
+    },
+    {
+      "genome": "T2T-CHM13v2",
+      "name": "Remote Cytobands",
+      "kind": "annotation",
+      "source": "https://example.org/genomes/t2t/cytoband.bed.gz",
+      "index_source": "https://example.org/genomes/t2t/cytoband.bed.gz.tbi",
+      "request_headers": {
+        "Authorization": "Bearer secret-token"
+      }
+    }
+  ]
+})";
+    if (!expectTrue(writeTextFile(manifestPath, manifest), "remote access manifest fixture should be written")) {
+        return false;
+    }
+
+    WorkspaceState workspace;
+    QString errorMessage;
+    if (!expectTrue(session_parsers::loadCaseManifest(manifestPath, &workspace, &errorMessage),
+                    "remote access manifest should load successfully")) {
+        std::cerr << "  parser error: " << errorMessage.toStdString() << '\n';
+        return false;
+    }
+
+    const TrackDescriptor& remoteTrack = workspace.session.tracks.at(0);
+    const GenomeAssetDescriptor* localAsset = findGenomeAssetByName(workspace.session.genomeAssets, "T2T Reference");
+    const GenomeAssetDescriptor* remoteAsset = findGenomeAssetByName(workspace.session.genomeAssets, "Remote Cytobands");
+
+    return expectTrue(workspace.session.genomeAssets.size() == 2,
+                      "manifest should preserve declared custom genome assets") &&
+           expectEqual(remoteTrack.authProfile, "signed-url",
+                       "remote tracks should preserve their auth profile") &&
+           expectTrue(remoteTrack.requestHeaders.size() == 2,
+                      "remote tracks should preserve request headers") &&
+           expectTrue(localAsset != nullptr, "local custom genome asset should be present") &&
+           expectEqual(localAsset->source,
+                       QDir::cleanPath(dir.filePath("reference/custom.fa")),
+                       "local genome assets should resolve relative to the manifest") &&
+           expectEqual(localAsset->indexSource,
+                       QDir::cleanPath(dir.filePath("reference/custom.fa.fai")),
+                       "local genome asset indexes should resolve relative to the manifest") &&
+           expectTrue(remoteAsset != nullptr, "remote custom genome asset should be present") &&
+           expectTrue(remoteAsset->requestHeaders.size() == 1,
+                      "remote genome assets should preserve request headers") &&
+           expectTrue(workspace.readinessIssues.isEmpty(),
+                      "well-declared remote assets and genome assets should not raise readiness issues");
+}
+
+bool testWorkspaceReadinessFlagsRemoteIndexesAndMissingGenomeAssets() {
+    QTemporaryDir tempDir;
+    if (!expectTrue(tempDir.isValid(), "temporary directory should be created")) {
+        return false;
+    }
+
+    QDir dir(tempDir.path());
+    dir.mkpath("reference");
+    const QString manifestPath = dir.filePath("readiness.case.json");
+    if (!expectTrue(writeTextFile(dir.filePath("reference/custom.fa.fai"), "chr1\t4\t6\t4\t5\n"),
+                    "reference index fixture should be written")) {
+        return false;
+    }
+    const QByteArray manifest = R"({
+  "schema": "igv-native-case/v1",
+  "title": "Readiness Checks",
+  "session": {
+    "genome": "CustomAssembly1",
+    "tracks": [
+      {
+        "name": "Remote Tumor DNA",
+        "source": "https://example.org/cases/tumor.bam"
+      }
+    ]
+  },
+  "genome_assets": [
+    {
+      "genome": "CustomAssembly1",
+      "name": "Missing Custom Reference",
+      "kind": "reference",
+      "source": "reference/custom.fa"
+    }
+  ]
+})";
+    if (!expectTrue(writeTextFile(manifestPath, manifest), "readiness manifest fixture should be written")) {
+        return false;
+    }
+
+    WorkspaceState workspace;
+    QString errorMessage;
+    if (!expectTrue(session_parsers::loadCaseManifest(manifestPath, &workspace, &errorMessage),
+                    "readiness manifest should load successfully")) {
+        std::cerr << "  parser error: " << errorMessage.toStdString() << '\n';
+        return false;
+    }
+
+    return expectTrue(countIssues(workspace.readinessIssues, "error", "Remote index missing") == 1,
+                      "remote indexed tracks should require explicit index URLs") &&
+           expectTrue(countIssues(workspace.readinessIssues, "error", "Genome asset missing") == 1,
+                      "missing local custom genome assets should be reported") &&
+           expectTrue(countIssues(workspace.readinessIssues, "warning", "Custom genome unavailable") == 0,
+                      "matching genome asset metadata should suppress the missing-custom-genome warning");
+}
+
 bool testLoadCaseManifestImportsReferencedSessionFile() {
     QTemporaryDir tempDir;
     if (!expectTrue(tempDir.isValid(), "temporary directory should be created")) {
@@ -387,6 +546,7 @@ bool testLoadCaseManifestImportsReferencedSessionFile() {
 
     QDir dir(tempDir.path());
     dir.mkpath("nested/data");
+    dir.mkpath("nested/genomes");
     if (!expectTrue(writeTextFile(dir.filePath("nested/data/tumor.bam"), "bam"), "referenced BAM fixture should be written")) {
         return false;
     }
@@ -398,6 +558,14 @@ bool testLoadCaseManifestImportsReferencedSessionFile() {
         return false;
     }
     if (!expectTrue(writeTextFile(dir.filePath("copy-number.seg"), "seg"), "extra track fixture should be written")) {
+        return false;
+    }
+    if (!expectTrue(writeTextFile(dir.filePath("nested/genomes/chm13.fa"), ">chr8\nACGT\n"),
+                    "custom genome asset fixture should be written")) {
+        return false;
+    }
+    if (!expectTrue(writeTextFile(dir.filePath("nested/genomes/chm13.fa.fai"), "chr8\t4\t6\t4\t5\n"),
+                    "custom genome asset index fixture should be written")) {
         return false;
     }
 
@@ -419,6 +587,9 @@ bool testLoadCaseManifestImportsReferencedSessionFile() {
   "schema": "igv-native-case/v1",
   "title": "Referenced Session",
   "session_file": "nested/session.json",
+  "genome_assets": [
+    { "genome": "T2T-CHM13v2", "name": "CHM13 Reference", "kind": "reference", "source": "nested/genomes/chm13.fa" }
+  ],
   "tracks": [
     { "name": "Copy Number", "source": "copy-number.seg" }
   ],
@@ -472,6 +643,7 @@ bool testLoadCaseManifestSeedsReviewQueue() {
       "locus": "chr12:25245350-25245350",
       "label": "KRAS review",
       "status": "reviewed",
+      "decision": "needs-validation",
       "note": "Confirmed in tumor sample"
     }
   ]
@@ -498,6 +670,7 @@ bool testLoadCaseManifestSeedsReviewQueue() {
            expectTrue(manualItem != nullptr, "explicit manifest review items should be retained") &&
            expectEqual(manualItem->label, "KRAS review", "explicit manifest review labels should be preserved") &&
            expectEqual(manualItem->status, "reviewed", "explicit manifest review status should be preserved") &&
+           expectEqual(manualItem->decision, "Needs Validation", "explicit manifest review decisions should be preserved") &&
            expectEqual(manualItem->note, "Confirmed in tumor sample", "explicit manifest review notes should be preserved");
 }
 
@@ -547,12 +720,14 @@ bool testReviewPacketMarkdownUsesPresetAndQueue() {
     reviewedItem.locus = "chr7:55174772-55174772";
     reviewedItem.label = "EGFR L858R";
     reviewedItem.status = "reviewed";
+    reviewedItem.decision = "Somatic";
     reviewedItem.note = "Confirmed in tumor";
 
     ReviewItem pendingItem;
     pendingItem.locus = "chr7:55242465-55242465";
     pendingItem.label = "EGFR amplification";
     pendingItem.status = "follow-up";
+    pendingItem.decision = "Needs Validation";
     pendingItem.note = "Check copy-number support";
 
     workspace.session.reviewQueue = {reviewedItem, pendingItem};
@@ -567,10 +742,14 @@ bool testReviewPacketMarkdownUsesPresetAndQueue() {
            expectContains(markdown, "Preset: `Tumor vs Normal`", "review packet should record the active preset") &&
            expectContains(markdown, "Review queue: 2 total, 1 reviewed, 1 follow-up, 0 pending",
                           "review packet should summarize review item status counts") &&
+           expectContains(markdown, "Decisions: Needs Validation 1, Somatic 1",
+                          "review packet should summarize review decisions") &&
            expectContains(markdown, "Tumor DNA", "review packet should include tumor tracks for the selected preset") &&
            expectContains(markdown, "Normal DNA", "review packet should include normal tracks for the selected preset") &&
            expectNotContains(markdown, "Copy Number", "review packet should omit tracks outside the active preset") &&
            expectContains(markdown, "Confirmed in tumor", "review packet should include review notes") &&
+           expectContains(markdown, "| chr7:55174772-55174772 | EGFR L858R | reviewed | Somatic | Confirmed in tumor |",
+                          "review packet should include review decisions in the queue table") &&
            expectContains(markdown, "Genome mismatch", "review packet should include readiness issues");
 }
 
@@ -609,6 +788,7 @@ bool testReviewPacketHtmlIncludesSnapshots() {
     reviewItem.locus = "chr7:55174772-55174772";
     reviewItem.label = "EGFR L858R";
     reviewItem.status = "reviewed";
+    reviewItem.decision = "Somatic";
     reviewItem.note = "Tumor-only support.";
     workspace.session.reviewQueue = {reviewItem};
 
@@ -626,7 +806,9 @@ bool testReviewPacketHtmlIncludesSnapshots() {
            expectContains(html, "report_assets/review-01-egfr.png", "HTML report should include per-item snapshots") &&
            expectContains(html, "Tumor DNA", "HTML report should include visible preset tracks") &&
            expectNotContains(html, "Copy Number", "HTML report should omit tracks filtered by the preset") &&
-           expectContains(html, "Tumor-only support.", "HTML report should include review notes");
+           expectContains(html, "Tumor-only support.", "HTML report should include review notes") &&
+           expectContains(html, "Decisions: Somatic 1", "HTML report should summarize review decisions") &&
+           expectContains(html, "decision somatic", "HTML report should style review decisions");
 }
 
 bool testLoadCaseFolderAutoDiscoversTracksAndSampleInfo() {
@@ -685,6 +867,47 @@ bool testLoadCaseFolderAutoDiscoversTracksAndSampleInfo() {
            expectTrue(workspace.sampleInfo.rows.size() == 2, "case folders should parse sample metadata rows") &&
            expectEqual(workspace.sampleInfo.rows.at(0).value(1), "Tumor-1", "parsed sample metadata should preserve the first sample") &&
            expectTrue(workspace.readinessIssues.isEmpty(), "well-formed case folders should not raise readiness issues");
+}
+
+bool testLoadCaseFolderAutoDiscoversGenomeAssets() {
+    QTemporaryDir tempDir;
+    if (!expectTrue(tempDir.isValid(), "temporary directory should be created")) {
+        return false;
+    }
+
+    QDir dir(tempDir.path());
+    dir.mkpath("genomes");
+    if (!expectTrue(writeTextFile(dir.filePath("genomes/T2T-CHM13v2.fa"), ">chr1\nACGT\n"),
+                    "reference genome fixture should be written")) {
+        return false;
+    }
+    if (!expectTrue(writeTextFile(dir.filePath("genomes/T2T-CHM13v2.fa.fai"), "chr1\t4\t6\t4\t5\n"),
+                    "reference genome index fixture should be written")) {
+        return false;
+    }
+
+    WorkspaceState workspace;
+    QString errorMessage;
+    if (!expectTrue(session_parsers::loadCaseFolder(dir.path(), &workspace, &errorMessage),
+                    "asset-only case folder should load successfully")) {
+        std::cerr << "  parser error: " << errorMessage.toStdString() << '\n';
+        return false;
+    }
+
+    const GenomeAssetDescriptor* referenceAsset =
+        findGenomeAssetByName(workspace.session.genomeAssets, "T2T-CHM13v2.fa");
+
+    return expectEqual(workspace.session.genome, "T2T-CHM13v2",
+                       "asset-only case folders should adopt the discovered custom genome id") &&
+           expectTrue(workspace.session.genomeAssets.size() == 1,
+                      "asset-only case folders should preserve discovered genome assets") &&
+           expectTrue(referenceAsset != nullptr, "discovered reference genome assets should be retained") &&
+           expectTrue(workspace.session.tracks.size() == 1,
+                      "asset-only case folders should seed a reference lane") &&
+           expectEqual(workspace.session.tracks.at(0).source, "builtin://reference",
+                       "asset-only case folders should seed the builtin reference lane") &&
+           expectTrue(workspace.readinessIssues.isEmpty(),
+                      "existing autodiscovered genome assets should not raise readiness issues");
 }
 
 bool testSampleMatchingBuildsCohortPresets() {
@@ -762,11 +985,15 @@ int main(int argc, char* argv[]) {
         {"xml session imports tracks and rois", &testLoadIgvXmlSessionImportsTracksAndRois},
         {"xml session falls back to resources", &testLoadIgvXmlSessionFallsBackToResources},
         {"case manifest builds workspace readiness", &testLoadCaseManifestBuildsWorkspaceReadiness},
+        {"case manifest parses remote access and genome assets", &testLoadCaseManifestParsesRemoteAccessAndGenomeAssets},
+        {"workspace readiness flags remote indexes and missing genome assets",
+         &testWorkspaceReadinessFlagsRemoteIndexesAndMissingGenomeAssets},
         {"case manifest imports referenced session file", &testLoadCaseManifestImportsReferencedSessionFile},
         {"case manifest seeds review queue", &testLoadCaseManifestSeedsReviewQueue},
         {"review packet markdown uses preset and queue", &testReviewPacketMarkdownUsesPresetAndQueue},
         {"review packet html includes snapshots", &testReviewPacketHtmlIncludesSnapshots},
         {"case folder autodiscovers tracks and sample info", &testLoadCaseFolderAutoDiscoversTracksAndSampleInfo},
+        {"case folder autodiscovers genome assets", &testLoadCaseFolderAutoDiscoversGenomeAssets},
         {"sample matching builds cohort presets", &testSampleMatchingBuildsCohortPresets},
     };
 

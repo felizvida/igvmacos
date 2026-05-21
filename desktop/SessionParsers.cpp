@@ -20,13 +20,14 @@
 
 namespace {
 
-const QStringList kDefaultGenomes = {"GRCh38/hg38", "hg19", "GRCm39/mm39"};
+const QStringList kDefaultGenomes = {"GRCh38/hg38", "hg38", "GRCh38", "hg19",
+                                     "GRCm39/mm39", "mm39", "GRCm39"};
 const QStringList kTrackExtensions = {
     ".bam", ".cram", ".sam", ".vcf", ".vcf.gz", ".bcf", ".bed", ".bed.gz", ".gff", ".gff3",
     ".gff.gz", ".gtf", ".gtf.gz", ".bb", ".bigbed", ".bw", ".bigwig", ".wig", ".bedgraph",
     ".tdf", ".seg"
 };
-const QStringList kIndexExtensions = {".bai", ".crai", ".tbi", ".csi", ".idx"};
+const QStringList kIndexExtensions = {".bai", ".crai", ".tbi", ".csi", ".idx", ".fai"};
 
 QString fileLabelForSource(const QString& source) {
     const QUrl url(source);
@@ -56,6 +57,9 @@ bool isCompressedTabixTrack(const QString& lowerSource) {
 bool defaultRequiresIndex(const QString& source, const QString& kind) {
     const QString lower = source.toLower();
     if (lower.endsWith(".bam") || lower.endsWith(".cram")) {
+        return true;
+    }
+    if (kind == "reference" && (lower.endsWith(".fa") || lower.endsWith(".fasta"))) {
         return true;
     }
     if (lower.endsWith(".bcf") || isCompressedTabixTrack(lower)) {
@@ -148,10 +152,29 @@ QString inferDefaultIndexSource(const TrackDescriptor& track) {
     if (lower.endsWith(".bcf")) {
         return track.source + ".csi";
     }
+    if (lower.endsWith(".fa") || lower.endsWith(".fasta")) {
+        return track.source + ".fai";
+    }
     if (isCompressedTabixTrack(lower)) {
         return track.source + ".tbi";
     }
     return {};
+}
+
+QString inferDefaultIndexSource(const GenomeAssetDescriptor& asset) {
+    if (!asset.indexSource.trimmed().isEmpty()) {
+        return asset.indexSource;
+    }
+
+    if (!isLocalResolvableSource(asset.source)) {
+        return {};
+    }
+
+    TrackDescriptor track;
+    track.source = asset.source;
+    track.name = asset.name;
+    track.kind = asset.kind.isEmpty() ? "reference" : asset.kind;
+    return inferDefaultIndexSource(track);
 }
 
 QString defaultVisibilityForKind(const QString& kind) {
@@ -196,6 +219,25 @@ bool isSampleInfoCandidatePath(const QString& path) {
         return false;
     }
     return lower.contains("sample") || lower.contains("attribute") || lower.contains("metadata");
+}
+
+bool isGenomeAssetCandidatePath(const QString& path) {
+    const QString lower = path.toLower();
+    if (isIndexFilePath(lower)) {
+        return false;
+    }
+
+    const QString kind = session_parsers::inferTrackKind(lower);
+    if (kind == "reference") {
+        return true;
+    }
+    if (kind != "annotation") {
+        return false;
+    }
+
+    return lower.contains("/genome") || lower.contains("/reference") || lower.contains("/annotation") ||
+           lower.contains("\\genome") || lower.contains("\\reference") || lower.contains("\\annotation") ||
+           lower.contains("cyto") || lower.contains("refseq") || lower.contains("gene");
 }
 
 QStringList findFilesRecursively(const QString& rootPath, bool (*predicate)(const QString&)) {
@@ -245,6 +287,31 @@ QString normalizeIdentifier(const QString& value) {
     return normalized;
 }
 
+bool isKnownDefaultGenome(const QString& genome) {
+    return kDefaultGenomes.contains(genome);
+}
+
+QString inferGenomeIdForAsset(const QString& source,
+                              const QString& preferredGenome,
+                              const QStringList& knownGenomes) {
+    const QString normalizedSource = normalizeIdentifier(source);
+    for (const QString& genome : knownGenomes) {
+        if (genome.trimmed().isEmpty()) {
+            continue;
+        }
+        const QString normalizedGenome = normalizeIdentifier(genome);
+        if (!normalizedGenome.isEmpty() && normalizedSource.contains(normalizedGenome)) {
+            return genome;
+        }
+    }
+
+    if (!preferredGenome.trimmed().isEmpty() && !isKnownDefaultGenome(preferredGenome)) {
+        return preferredGenome;
+    }
+
+    return QFileInfo(source).completeBaseName();
+}
+
 QString titleCaseLabel(const QString& value) {
     const QStringList parts =
         value.split(QRegularExpression("[\\s_\\-]+"), Qt::SkipEmptyParts);
@@ -280,6 +347,66 @@ QString statusClassName(const QString& status) {
         return "follow-up";
     }
     return "pending";
+}
+
+QString normalizeReviewDecision(const QString& decision) {
+    const QString normalized = normalizeIdentifier(decision);
+    if (normalized.isEmpty()) {
+        return {};
+    }
+    if (normalized == "somatic") {
+        return "somatic";
+    }
+    if (normalized == "germline") {
+        return "germline";
+    }
+    if (normalized == "artifact") {
+        return "artifact";
+    }
+    if (normalized == "needsvalidation" || normalized == "validation" ||
+        normalized == "needsorthogonalvalidation") {
+        return "needs-validation";
+    }
+    if (normalized == "uncertain" || normalized == "unknown") {
+        return "uncertain";
+    }
+    return decision.trimmed().toLower().replace('_', '-').replace(' ', '-');
+}
+
+QString decisionClassName(const QString& decision) {
+    const QString normalized = normalizeReviewDecision(decision);
+    return normalized.isEmpty() ? "unassigned" : normalized;
+}
+
+QString decisionDisplayLabel(const QString& decision) {
+    const QString normalized = normalizeReviewDecision(decision);
+    if (normalized.isEmpty()) {
+        return {};
+    }
+    if (normalized == "needs-validation") {
+        return "Needs Validation";
+    }
+    return titleCaseLabel(normalized);
+}
+
+QString reviewDecisionSummaryText(const QList<ReviewItem>& items) {
+    QMap<QString, int> counts;
+    for (const ReviewItem& item : items) {
+        const QString normalized = normalizeReviewDecision(item.decision);
+        if (!normalized.isEmpty()) {
+            counts[normalized] += 1;
+        }
+    }
+
+    if (counts.isEmpty()) {
+        return {};
+    }
+
+    QStringList parts;
+    for (auto it = counts.constBegin(); it != counts.constEnd(); ++it) {
+        parts.append(QString("%1 %2").arg(decisionDisplayLabel(it.key())).arg(it.value()));
+    }
+    return parts.join(", ");
 }
 
 int firstMatchingHeaderIndex(const QStringList& headers, const QStringList& candidates) {
@@ -391,6 +518,14 @@ QString buildTrackKey(const TrackDescriptor& track) {
     return sourceKey + "|" + track.name;
 }
 
+QString buildGenomeAssetKey(const GenomeAssetDescriptor& asset) {
+    const QString genomeKey = asset.genomeId.isEmpty() ? QStringLiteral("<unknown-genome>") : asset.genomeId;
+    const QString kindKey = asset.kind.isEmpty() ? QStringLiteral("<unknown-kind>") : asset.kind;
+    const QString sourceKey = asset.source.isEmpty() ? QStringLiteral("<none>") : asset.source;
+    const QString nameKey = asset.name.isEmpty() ? QStringLiteral("<unnamed>") : asset.name;
+    return genomeKey + "|" + kindKey + "|" + sourceKey + "|" + nameKey;
+}
+
 void finalizeTrackDescriptor(TrackDescriptor* track) {
     if (track == nullptr) {
         return;
@@ -419,6 +554,31 @@ void finalizeTrackDescriptor(TrackDescriptor* track) {
         const QString inferredIndex = inferDefaultIndexSource(*track);
         if (!inferredIndex.isEmpty() && QFileInfo::exists(inferredIndex)) {
             track->indexSource = inferredIndex;
+        }
+    }
+}
+
+void finalizeGenomeAssetDescriptor(GenomeAssetDescriptor* asset) {
+    if (asset == nullptr) {
+        return;
+    }
+
+    if (asset->kind.isEmpty()) {
+        asset->kind = session_parsers::inferTrackKind(asset->source);
+    }
+    if (asset->kind.isEmpty() || asset->kind == "track") {
+        asset->kind = "reference";
+    }
+    if (asset->name.isEmpty()) {
+        asset->name = fileLabelForSource(asset->source);
+    }
+    if (asset->name.isEmpty()) {
+        asset->name = asset->genomeId.isEmpty() ? "Genome Asset" : QString("%1 asset").arg(asset->genomeId);
+    }
+    if (asset->requiresIndex && asset->indexSource.isEmpty()) {
+        const QString inferredIndex = inferDefaultIndexSource(*asset);
+        if (!inferredIndex.isEmpty() && QFileInfo::exists(inferredIndex)) {
+            asset->indexSource = inferredIndex;
         }
     }
 }
@@ -539,9 +699,96 @@ QList<ReviewItem> parseReviewQueue(const QJsonArray& items) {
         item.locus = itemObject.value("locus").toString().trimmed();
         item.label = itemObject.value("label").toString().trimmed();
         item.status = itemObject.value("status").toString("pending").trimmed();
+        item.decision = decisionDisplayLabel(itemObject.value("decision").toString().trimmed());
         item.note = itemObject.value("note").toString().trimmed();
         if (!item.locus.isEmpty()) {
             values.append(item);
+        }
+    }
+    return values;
+}
+
+RequestHeader parseRequestHeaderObject(const QJsonObject& object) {
+    RequestHeader header;
+    header.name =
+        object.value("name").toString(object.value("key").toString(object.value("header").toString())).trimmed();
+    header.value = object.value("value").toString().trimmed();
+    return header;
+}
+
+QList<RequestHeader> parseRequestHeaders(const QJsonValue& headerValue) {
+    QList<RequestHeader> headers;
+    QSet<QString> seen;
+
+    auto appendHeader = [&headers, &seen](const RequestHeader& header) {
+        const QString key = header.name.trimmed().toLower() + "|" + header.value;
+        if (key == "|" || seen.contains(key)) {
+            return;
+        }
+        seen.insert(key);
+        headers.append(header);
+    };
+
+    if (headerValue.isObject()) {
+        const QJsonObject object = headerValue.toObject();
+        for (auto it = object.constBegin(); it != object.constEnd(); ++it) {
+            appendHeader(RequestHeader{it.key().trimmed(), it.value().toString().trimmed()});
+        }
+        return headers;
+    }
+
+    if (!headerValue.isArray()) {
+        return headers;
+    }
+
+    for (const QJsonValue& entry : headerValue.toArray()) {
+        if (entry.isObject()) {
+            appendHeader(parseRequestHeaderObject(entry.toObject()));
+            continue;
+        }
+
+        const QString line = entry.toString().trimmed();
+        const int separatorIndex = line.indexOf(':');
+        if (separatorIndex <= 0) {
+            continue;
+        }
+
+        appendHeader(
+            RequestHeader{line.left(separatorIndex).trimmed(), line.mid(separatorIndex + 1).trimmed()});
+    }
+
+    return headers;
+}
+
+QList<GenomeAssetDescriptor> parseGenomeAssets(const QJsonArray& assets, const QFileInfo* baseFileInfo) {
+    QList<GenomeAssetDescriptor> values;
+    for (const QJsonValue& assetValue : assets) {
+        const QJsonObject assetObject = assetValue.toObject();
+
+        GenomeAssetDescriptor asset;
+        asset.genomeId =
+            assetObject.value("genome").toString(assetObject.value("genome_id").toString()).trimmed();
+        asset.name = assetObject.value("name").toString().trimmed();
+        asset.kind = assetObject.value("kind").toString().trimmed();
+
+        const QString rawSource =
+            assetObject.value("source").toString(assetObject.value("path").toString()).trimmed();
+        asset.source = baseFileInfo == nullptr ? rawSource : resolveSessionReference(rawSource, *baseFileInfo);
+
+        const QString rawIndexSource =
+            assetObject.value("index_source").toString(assetObject.value("index").toString()).trimmed();
+        asset.indexSource =
+            baseFileInfo == nullptr ? rawIndexSource : resolveSessionReference(rawIndexSource, *baseFileInfo);
+        asset.authProfile = assetObject.value("auth_profile").toString().trimmed();
+        asset.requestHeaders = parseRequestHeaders(assetObject.value("request_headers"));
+        asset.requiresIndex = assetObject.contains("requires_index")
+                                  ? assetObject.value("requires_index").toBool()
+                                  : defaultRequiresIndex(asset.source, asset.kind);
+
+        finalizeGenomeAssetDescriptor(&asset);
+
+        if (!asset.genomeId.isEmpty() || !asset.source.isEmpty()) {
+            values.append(asset);
         }
     }
     return values;
@@ -579,6 +826,8 @@ QList<TrackDescriptor> parseTracks(const QJsonArray& tracks, const QFileInfo* ba
         track.expectedGenome = trackObject.value("expected_genome").toString().trimmed();
         track.group = trackObject.value("group").toString().trimmed();
         track.sampleId = trackObject.value("sample_id").toString().trimmed();
+        track.authProfile = trackObject.value("auth_profile").toString().trimmed();
+        track.requestHeaders = parseRequestHeaders(trackObject.value("request_headers"));
         track.requiresIndex = trackObject.contains("requires_index")
                                   ? trackObject.value("requires_index").toBool()
                                   : defaultRequiresIndex(track.source, track.kind);
@@ -940,6 +1189,15 @@ SessionState loadNativeSessionObject(const QJsonObject& object, const QFileInfo*
 
     session.rois = parseRois(object.value("rois").toArray());
     session.reviewQueue = parseReviewQueue(object.value("review_queue").toArray());
+    session.genomeAssets = parseGenomeAssets(object.value("genome_assets").toArray(), baseFileInfo);
+    for (GenomeAssetDescriptor& asset : session.genomeAssets) {
+        if (asset.genomeId.isEmpty()) {
+            asset.genomeId = session.genome;
+        }
+        if (!asset.genomeId.isEmpty() && !session.genomes.contains(asset.genomeId)) {
+            session.genomes.append(asset.genomeId);
+        }
+    }
     session.tracks = parseTracks(object.value("tracks").toArray(), baseFileInfo);
 
     if (session.tracks.isEmpty()) {
@@ -994,6 +1252,30 @@ QList<TrackDescriptor> discoverTracks(const QString& rootPath) {
     return tracks;
 }
 
+QList<GenomeAssetDescriptor> discoverGenomeAssets(const QString& rootPath, const SessionState& session) {
+    QList<GenomeAssetDescriptor> assets;
+    QSet<QString> seen;
+    const QStringList files = findFilesRecursively(rootPath, &isGenomeAssetCandidatePath);
+    for (const QString& fileName : files) {
+        GenomeAssetDescriptor asset;
+        asset.source = QDir::cleanPath(fileName);
+        asset.name = fileLabelForSource(fileName);
+        asset.kind = session_parsers::inferTrackKind(fileName);
+        asset.genomeId = inferGenomeIdForAsset(fileName, session.genome, session.genomes);
+        asset.requiresIndex = defaultRequiresIndex(asset.source, asset.kind);
+        finalizeGenomeAssetDescriptor(&asset);
+
+        const QString key = buildGenomeAssetKey(asset);
+        if (seen.contains(key)) {
+            continue;
+        }
+
+        seen.insert(key);
+        assets.append(asset);
+    }
+    return assets;
+}
+
 QList<ReadinessIssue> discoveryIssuesForCandidates(const QStringList& candidates,
                                                    const QString& chosen,
                                                    const QString& checkLabel) {
@@ -1011,6 +1293,18 @@ QList<ReadinessIssue> discoveryIssuesForCandidates(const QStringList& candidates
 QList<ReadinessIssue> buildReadinessIssues(const WorkspaceState& workspace) {
     QList<ReadinessIssue> issues = workspace.importIssues;
     const SessionState& session = workspace.session;
+
+    auto appendHeaderIssues = [&issues](const QList<RequestHeader>& headers,
+                                        const QString& label,
+                                        const QString& check) {
+        for (const RequestHeader& header : headers) {
+            if (header.name.trimmed().isEmpty() || header.value.trimmed().isEmpty()) {
+                issues.append({"warning",
+                               check,
+                               QString("%1 has an incomplete request header entry.").arg(label)});
+            }
+        }
+    };
 
     if (session.genome.trimmed().isEmpty()) {
         issues.append({"warning", "Genome not set", "This workspace does not declare a target genome build."});
@@ -1034,6 +1328,8 @@ QList<ReadinessIssue> buildReadinessIssues(const WorkspaceState& workspace) {
                            QString("%1 could not be found at %2.").arg(trackName, QDir::toNativeSeparators(track.source))});
         }
 
+        appendHeaderIssues(track.requestHeaders, trackName, "Request header incomplete");
+
         if (!track.expectedGenome.trimmed().isEmpty() && !session.genome.trimmed().isEmpty() &&
             track.expectedGenome != session.genome) {
             issues.append({"warning",
@@ -1043,18 +1339,79 @@ QList<ReadinessIssue> buildReadinessIssues(const WorkspaceState& workspace) {
         }
 
         const QString inferredIndex = inferDefaultIndexSource(track);
-        if (!track.indexSource.trimmed().isEmpty() && isLocalResolvableSource(track.indexSource) &&
+        if (isRemoteSource(track.source) && track.requiresIndex && track.indexSource.trimmed().isEmpty()) {
+            issues.append({"error",
+                           "Remote index missing",
+                           QString("%1 is remote and requires an explicit index URL in the manifest or session.")
+                               .arg(trackName)});
+        } else if (!track.indexSource.trimmed().isEmpty() && isLocalResolvableSource(track.indexSource) &&
             !QFileInfo::exists(track.indexSource)) {
             issues.append({"error",
                            "Index file missing",
                            QString("%1 expects an index at %2.")
                                .arg(trackName, QDir::toNativeSeparators(track.indexSource))});
-        } else if (track.requiresIndex && !inferredIndex.isEmpty() && !QFileInfo::exists(inferredIndex)) {
+        } else if (track.requiresIndex && !inferredIndex.isEmpty() && isLocalResolvableSource(inferredIndex) &&
+                   !QFileInfo::exists(inferredIndex)) {
             issues.append({"error",
                            "Index file missing",
                            QString("%1 requires an index sidecar and none was found at %2.")
                                .arg(trackName, QDir::toNativeSeparators(inferredIndex))});
         }
+    }
+
+    QSet<QString> assetGenomes;
+    for (const GenomeAssetDescriptor& asset : session.genomeAssets) {
+        if (!asset.genomeId.trimmed().isEmpty()) {
+            assetGenomes.insert(asset.genomeId.trimmed());
+        }
+
+        const QString assetLabel = asset.name.isEmpty()
+                                       ? QString("%1 %2").arg(asset.genomeId.isEmpty() ? "Genome" : asset.genomeId,
+                                                              asset.kind.isEmpty() ? "asset" : asset.kind)
+                                       : asset.name;
+
+        if (asset.source.trimmed().isEmpty()) {
+            issues.append({"error",
+                           "Genome asset missing",
+                           QString("%1 does not declare a source path or URL.").arg(assetLabel)});
+            continue;
+        }
+
+        if (isLocalResolvableSource(asset.source) && !QFileInfo::exists(asset.source)) {
+            issues.append({"error",
+                           "Genome asset missing",
+                           QString("%1 could not be found at %2.")
+                               .arg(assetLabel, QDir::toNativeSeparators(asset.source))});
+        }
+
+        appendHeaderIssues(asset.requestHeaders, assetLabel, "Request header incomplete");
+
+        const QString inferredIndex = inferDefaultIndexSource(asset);
+        if (isRemoteSource(asset.source) && asset.requiresIndex && asset.indexSource.trimmed().isEmpty()) {
+            issues.append({"error",
+                           "Genome asset index missing",
+                           QString("%1 is remote and requires an explicit index URL.").arg(assetLabel)});
+        } else if (!asset.indexSource.trimmed().isEmpty() && isLocalResolvableSource(asset.indexSource) &&
+                   !QFileInfo::exists(asset.indexSource)) {
+            issues.append({"error",
+                           "Genome asset index missing",
+                           QString("%1 expects an index at %2.")
+                               .arg(assetLabel, QDir::toNativeSeparators(asset.indexSource))});
+        } else if (asset.requiresIndex && !inferredIndex.isEmpty() && isLocalResolvableSource(inferredIndex) &&
+                   !QFileInfo::exists(inferredIndex)) {
+            issues.append({"error",
+                           "Genome asset index missing",
+                           QString("%1 requires an index sidecar and none was found at %2.")
+                               .arg(assetLabel, QDir::toNativeSeparators(inferredIndex))});
+        }
+    }
+
+    if (!session.genome.trimmed().isEmpty() && !kDefaultGenomes.contains(session.genome) &&
+        !assetGenomes.contains(session.genome)) {
+        issues.append({"warning",
+                       "Custom genome unavailable",
+                       QString("%1 is selected, but no matching genome asset was loaded for this workspace.")
+                           .arg(session.genome)});
     }
 
     for (const QString& sampleInfoFile : workspace.sampleInfoFiles) {
@@ -1412,6 +1769,30 @@ bool loadCaseManifest(const QString& fileName, WorkspaceState* out, QString* err
         session.reviewQueue.append(item);
     }
 
+    QSet<QString> seenGenomeAssets;
+    for (const GenomeAssetDescriptor& asset : session.genomeAssets) {
+        seenGenomeAssets.insert(buildGenomeAssetKey(asset));
+    }
+
+    const QList<GenomeAssetDescriptor> extraGenomeAssets =
+        parseGenomeAssets(object.value("genome_assets").toArray(), &manifestFileInfo);
+    for (GenomeAssetDescriptor asset : extraGenomeAssets) {
+        if (asset.genomeId.isEmpty()) {
+            asset.genomeId = session.genome;
+        }
+        const QString key = buildGenomeAssetKey(asset);
+        if (seenGenomeAssets.contains(key)) {
+            continue;
+        }
+        seenGenomeAssets.insert(key);
+        session.genomeAssets.append(asset);
+    }
+    for (const GenomeAssetDescriptor& asset : session.genomeAssets) {
+        if (!asset.genomeId.isEmpty() && !session.genomes.contains(asset.genomeId)) {
+            session.genomes.append(asset.genomeId);
+        }
+    }
+
     QSet<QString> seenTracks;
     for (const TrackDescriptor& track : session.tracks) {
         seenTracks.insert(buildTrackKey(track));
@@ -1517,12 +1898,68 @@ bool loadCaseFolder(const QString& directoryPath, WorkspaceState* out, QString* 
         }
     }
 
+    QSet<QString> seenGenomeAssets;
+    for (const GenomeAssetDescriptor& asset : session.genomeAssets) {
+        seenGenomeAssets.insert(buildGenomeAssetKey(asset));
+    }
+    const QList<GenomeAssetDescriptor> discoveredGenomeAssets = discoverGenomeAssets(rootPath, session);
+    for (GenomeAssetDescriptor asset : discoveredGenomeAssets) {
+        if (asset.genomeId.isEmpty()) {
+            asset.genomeId = session.genome;
+        }
+
+        const QString key = buildGenomeAssetKey(asset);
+        if (seenGenomeAssets.contains(key)) {
+            continue;
+        }
+
+        seenGenomeAssets.insert(key);
+        session.genomeAssets.append(asset);
+    }
+    for (const GenomeAssetDescriptor& asset : session.genomeAssets) {
+        if (!asset.genomeId.isEmpty() && !session.genomes.contains(asset.genomeId)) {
+            session.genomes.append(asset.genomeId);
+        }
+    }
+
+    if (workspace.sessionSource.isEmpty() && session.tracks.isEmpty() && !session.genomeAssets.isEmpty()) {
+        for (const GenomeAssetDescriptor& asset : session.genomeAssets) {
+            if (asset.kind == "reference") {
+                session.tracks.append(makeTrack("builtin://reference", "Reference Sequence", "reference", "always"));
+                break;
+            }
+        }
+        for (const GenomeAssetDescriptor& asset : session.genomeAssets) {
+            if (asset.kind == "annotation") {
+                session.tracks.append(makeTrack("builtin://genes", "RefSeq Genes", "annotation", "always"));
+                break;
+            }
+        }
+    }
+
+    if (workspace.sessionSource.isEmpty() && !session.genomeAssets.isEmpty() && isKnownDefaultGenome(session.genome)) {
+        QSet<QString> discoveredGenomes;
+        for (const GenomeAssetDescriptor& asset : session.genomeAssets) {
+            if (!asset.genomeId.trimmed().isEmpty()) {
+                discoveredGenomes.insert(asset.genomeId.trimmed());
+            }
+        }
+        if (discoveredGenomes.size() == 1) {
+            session.genome = *discoveredGenomes.constBegin();
+            if (!session.genomes.contains(session.genome)) {
+                session.genomes.prepend(session.genome);
+            }
+        }
+    }
+
     workspace.session = session;
     workspace.sampleInfo = parseSampleInfoFiles(workspace.sampleInfoFiles, &workspace.importIssues);
 
-    if (workspace.sessionSource.isEmpty() && workspace.session.tracks.isEmpty() && workspace.sampleInfoFiles.isEmpty()) {
+    if (workspace.sessionSource.isEmpty() && workspace.session.tracks.isEmpty() &&
+        workspace.sampleInfoFiles.isEmpty() && workspace.session.genomeAssets.isEmpty()) {
         if (errorMessage != nullptr) {
-            *errorMessage = "No supported sessions, tracks, or sample metadata files were found in the selected folder.";
+            *errorMessage =
+                "No supported sessions, tracks, genome assets, or sample metadata files were found in the selected folder.";
         }
         return false;
     }
@@ -1598,6 +2035,10 @@ QString buildReviewPacketMarkdown(const WorkspaceState& workspace, const QString
                     .arg(reviewedCount)
                     .arg(followUpCount)
                     .arg(pendingCount);
+    const QString decisionSummary = reviewDecisionSummaryText(workspace.session.reviewQueue);
+    if (!decisionSummary.isEmpty()) {
+        markdown += QString("- Decisions: %1\n").arg(markdownEscape(decisionSummary));
+    }
     if (!workspace.session.locus.trimmed().isEmpty()) {
         markdown += QString("- Current locus: `%1`\n").arg(markdownEscape(workspace.session.locus));
     }
@@ -1625,13 +2066,14 @@ QString buildReviewPacketMarkdown(const WorkspaceState& workspace, const QString
     if (workspace.session.reviewQueue.isEmpty()) {
         markdown += "No review items are currently queued.\n";
     } else {
-        markdown += "| Locus | Label | Status | Note |\n";
-        markdown += "| --- | --- | --- | --- |\n";
+        markdown += "| Locus | Label | Status | Decision | Note |\n";
+        markdown += "| --- | --- | --- | --- | --- |\n";
         for (const ReviewItem& item : workspace.session.reviewQueue) {
-            markdown += QString("| %1 | %2 | %3 | %4 |\n")
+            markdown += QString("| %1 | %2 | %3 | %4 | %5 |\n")
                             .arg(markdownEscape(item.locus),
                                  markdownEscape(item.label.isEmpty() ? "Review Item" : item.label),
                                  markdownEscape(item.status.isEmpty() ? "pending" : item.status),
+                                 markdownEscape(item.decision.isEmpty() ? "-" : decisionDisplayLabel(item.decision)),
                                  markdownEscape(item.note.isEmpty() ? "-" : item.note));
         }
     }
@@ -1702,6 +2144,12 @@ QString buildReviewPacketHtml(const WorkspaceState& workspace,
         ".status.reviewed{background:#d8ead5;color:#235239;}"
         ".status.follow-up{background:#f6e6c8;color:#7a5715;}"
         ".status.pending{background:#d9e5eb;color:#38505c;}"
+        ".decision{display:inline-block;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:700;letter-spacing:.04em;background:#ece5d8;color:#42545d;margin-left:8px;}"
+        ".decision.somatic{background:#f4d9cf;color:#7b3320;}"
+        ".decision.germline{background:#d7e4ef;color:#23465f;}"
+        ".decision.artifact{background:#f1dad3;color:#7a3b2f;}"
+        ".decision.needs-validation{background:#f6e6c8;color:#7a5715;}"
+        ".decision.uncertain{background:#d9e5eb;color:#38505c;}"
         ".note{margin:10px 0 0;font-size:14px;line-height:1.5;}"
         "code{background:#f1ede5;border-radius:6px;padding:1px 6px;}"
         "</style>\n</head>\n<body>\n";
@@ -1713,6 +2161,10 @@ QString buildReviewPacketHtml(const WorkspaceState& workspace,
                 .arg(htmlEscape(workspace.session.genome), htmlEscape(resolvedPresetName));
     if (!workspace.session.locus.trimmed().isEmpty()) {
         html += QString("<p>Current locus: <code>%1</code></p>\n").arg(htmlEscape(workspace.session.locus));
+    }
+    const QString decisionSummary = reviewDecisionSummaryText(workspace.session.reviewQueue);
+    if (!decisionSummary.isEmpty()) {
+        html += QString("<p>Decisions: %1</p>\n").arg(htmlEscape(decisionSummary));
     }
     html += "</section>\n";
 
@@ -1780,6 +2232,11 @@ QString buildReviewPacketHtml(const WorkspaceState& workspace,
             html += QString("<div class=\"meta\"><code>%1</code></div>\n").arg(htmlEscape(item.locus));
             html += QString("<span class=\"status %1\">%2</span>\n")
                         .arg(statusClassName(status), htmlEscape(status));
+            if (!item.decision.trimmed().isEmpty()) {
+                html += QString("<span class=\"decision %1\">%2</span>\n")
+                            .arg(decisionClassName(item.decision),
+                                 htmlEscape(decisionDisplayLabel(item.decision)));
+            }
             if (!item.note.trimmed().isEmpty()) {
                 html += QString("<p class=\"note\">%1</p>\n").arg(htmlEscape(item.note));
             }
